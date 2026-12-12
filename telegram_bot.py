@@ -549,8 +549,25 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
                             pass
 
             proc.wait()
-            if proc.returncode != 0 and summary.get("ok", 0) == 0:
-                # Ambil baris error terakhir / Runtime error dari log file jika ada
+            ok_cnt = summary.get("ok", 0)
+            has_rate_limit = False
+            # Periksa apakah ada hasil atau log yang menyebutkan rate_limit / you can't create a new account
+            for r_item in summary.get("results", []):
+                if r_item.get("status") == "rate_limited" or "rate-limit" in str(r_item.get("error", "")).lower():
+                    has_rate_limit = True
+                    break
+            if os.path.exists(log_path):
+                try:
+                    with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                        log_content = lf.read()
+                        if "you can't create a new account right now" in log_content.lower() or "rate-limit" in log_content.lower():
+                            has_rate_limit = True
+                except Exception:
+                    pass
+
+            if has_rate_limit:
+                err_msg = "Server Meta membatasi pembuatan akun dari IP proxy ini saat ini. Tunggu beberapa saat atau ganti proxy."
+            elif proc.returncode != 0 and ok_cnt == 0:
                 log_tail = ""
                 if os.path.exists(log_path):
                     try:

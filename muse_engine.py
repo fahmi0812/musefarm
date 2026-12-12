@@ -347,13 +347,30 @@ async def _click_shifter_back(page) -> bool:
     return True
 
 
-async def _ensure_landed(page, log_fn, timeout: float = 90.0) -> bool:
+async def _ensure_landed(page, log_fn, timeout: float = 90.0, job_id: str = "default", round_idx: int = 1) -> str:
     t0 = time.time()
     back_clicked = 0
     while time.time() - t0 < timeout:
-        state, _ = await _classify_landing(page)
+        state, page_text = await _classify_landing(page)
         if state in ("ready", "waitlist"):
-            return True
+            return state
+
+        # Cek fail-fast rate-limit Meta di frame muse/utama ataupun callback
+        combined_txt = page_text.lower()
+        for fr in page.frames:
+            try:
+                combined_txt += " " + (await fr.evaluate("() => (document.body ? document.body.innerText : '')")).lower()
+            except Exception:
+                pass
+
+        if "you can't create a new account right now" in combined_txt:
+            log_fn("Ditolak server Meta: You can't create a new account right now (IP/proxy sedang dibatasi)")
+            try:
+                os.makedirs("shots", exist_ok=True)
+                await page.screenshot(path=f"shots/debug_landing_{job_id}_{round_idx}.png")
+            except Exception:
+                pass
+            return "rate_limited"
 
         callback = next((fr for fr in page.frames if "auth.meta.com" in fr.url), None)
         if callback:
@@ -363,11 +380,13 @@ async def _ensure_landed(page, log_fn, timeout: float = 90.0) -> bool:
             except Exception:
                 pass
             if ("something went wrong" in txt.lower() or "sorry" in txt.lower()) and back_clicked < 2:
-                if await _click_shifter_back(page):
-                    back_clicked += 1
-                    log_fn("OIDC callback error -> klik kembali")
-                    await page.wait_for_timeout(4500)
-                    continue
+                if "you can't create a new account right now" not in txt.lower():
+                    if await _click_shifter_back(page):
+                        back_clicked += 1
+                        log_fn("OIDC callback error -> klik kembali")
+                        await page.wait_for_timeout(4500)
+                        continue
+
         if time.time() - t0 > 30 and back_clicked < 2:
             if await _click_shifter_back(page):
                 back_clicked += 1
@@ -375,7 +394,25 @@ async def _ensure_landed(page, log_fn, timeout: float = 90.0) -> bool:
                 await page.wait_for_timeout(4500)
                 continue
         await page.wait_for_timeout(1200)
-    return False
+
+    # End / Timeout diagnostics (hanya simpan 1 screenshot debug jika benar-benar unknown di akhir timeout)
+    urls = [fr.url for fr in page.frames]
+    txt_sample = ""
+    try:
+        f_main = _muse_frame(page) or page
+        txt_sample = await f_main.evaluate("() => (document.body ? document.body.innerText : '')")
+    except Exception:
+        pass
+    log_fn(f"[DIAG END] URLs: {urls}")
+    log_fn(f"[DIAG END] Text sample (300ch): {txt_sample[:300]!r}")
+    try:
+        os.makedirs("shots", exist_ok=True)
+        await page.screenshot(path=f"shots/debug_landing_{job_id}_{round_idx}.png")
+        log_fn(f"[DIAG END] Screenshot tersimpan: shots/debug_landing_{job_id}_{round_idx}.png")
+    except Exception as e:
+        log_fn(f"[DIAG END] Gagal ambil screenshot: {e}")
+
+    return "unknown"
 
 
 async def _redeem_invite_code(page, invite_code: str, log_fn, timeout: float = 75.0) -> bool:
@@ -722,7 +759,13 @@ async def _run_one_round(
         log_fn("Profil disubmit")
 
         await page.wait_for_timeout(2500)
-        await _ensure_landed(page, log_fn, timeout=90.0)
+        landed_res = await _ensure_landed(page, log_fn, timeout=90.0, job_id=job_id, round_idx=idx)
+        if landed_res == "rate_limited":
+            status = "rate_limited"
+            err_msg = "Meta rate-limit: IP proxy ini sedang dibatasi untuk buat akun baru"
+            log_fn(f"ERROR: {err_msg}")
+            return {"email": email, "status": status, "error": err_msg, "rc": 7}
+
         state, page_text = await _classify_landing(page)
         log_fn(f"Landing: {state}")
 
@@ -749,7 +792,8 @@ async def _run_one_round(
             return {"email": email, "status": status, "redeemed": redeemed, "rc": 0 if state == "ready" else 13}
 
         status = state
-        return {"email": email, "status": status, "rc": 6}
+        err_msg = f"Landing status unknown: {state}"
+        return {"email": email, "status": status, "error": err_msg, "rc": 6}
     except Exception as e:
         log_fn(f"ERROR: {e}")
         return {"email": email, "status": "error", "error": str(e), "rc": 1}
