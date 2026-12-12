@@ -44,7 +44,7 @@ DEFAULT_TEMPLATE = "https://muse.ai/?invite={code}"
 DEFAULT_TARGET = "https://muse.ai/"
 
 JOB_LOCK = threading.Lock()
-STATE_LOCK = threading.Lock()
+STATE_LOCK = threading.RLock()
 JOB_INFO: dict = {
     "running": False,
     "proc": None,
