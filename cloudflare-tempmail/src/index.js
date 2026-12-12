@@ -8,7 +8,22 @@ const CORS_HEADERS = {
 
 const MUSE_FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><rect width="64" height="64" rx="14" fill="#141619"/><path d="M16 44V23.5C16 20.4624 18.4624 18 21.5 18C23.0185 18 24.4443 18.6027 25.4988 19.6738L32 26.25L38.5012 19.6738C39.5557 18.6027 40.9815 18 42.5 18C45.5376 18 48 20.4624 48 23.5V44" fill="none" stroke="#3B82F6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 
-const MUSE_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="28" height="28"><rect width="64" height="64" rx="14" fill="#141619"/><path d="M16 44V23.5C16 20.4624 18.4624 18 21.5 18C23.0185 18 24.4443 18.6027 25.4988 19.6738L32 26.25L38.5012 19.6738C39.5557 18.6027 40.9815 18 42.5 18C45.5376 18 48 20.4624 48 23.5V44" fill="none" stroke="#3B82F6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+const MUSE_LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="24" height="24"><rect width="64" height="64" rx="14" fill="#141619"/><path d="M16 44V23.5C16 20.4624 18.4624 18 21.5 18C23.0185 18 24.4443 18.6027 25.4988 19.6738L32 26.25L38.5012 19.6738C39.5557 18.6027 40.9815 18 42.5 18C45.5376 18 48 20.4624 48 23.5V44" fill="none" stroke="#3B82F6" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
+
+const TTL_MS = 30 * 60 * 1000; // 30 minutes in milliseconds (received_at is Date.now())
+
+function ttlCutoff() {
+  return Date.now() - TTL_MS;
+}
+
+async function purgeExpired(env) {
+  try {
+    const cutoff = ttlCutoff();
+    await env.DB.prepare(`DELETE FROM emails WHERE received_at < ?`).bind(cutoff).run();
+  } catch (err) {
+    console.error("Purge expired error:", err);
+  }
+}
 
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
@@ -50,8 +65,10 @@ function normalizeEmail(value) {
   return (angle ? angle[1] : s).trim();
 }
 
-function escapeSqlLike(value) {
-  return value.replace(/[%_]/g, "\\$&");
+const EMAIL_REGEX = /^[a-z0-9._+-]{1,64}@[a-z0-9.-]+\.[a-z]{2,}$/i;
+
+function isValidEmail(val) {
+  return typeof val === "string" && EMAIL_REGEX.test(val.trim());
 }
 
 function escHtml(s) {
@@ -76,7 +93,7 @@ function renderHtml(mailDomain, initialAddress = "") {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>MuseMail — Temporary Secure Mail & OTP</title>
+  <title>MuseMail — Secure Temporary Mail & OTP</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <style>
     :root {
@@ -86,11 +103,12 @@ function renderHtml(mailDomain, initialAddress = "") {
       --line: #2e333c;
       --text: #eef1f6;
       --muted: #8f98a6;
-      --accent: #3b82f6;
-      --accent-soft: rgba(59,130,246,0.16);
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --accent-soft: rgba(37,99,235,0.16);
       --ok: #34d399;
       --danger: #f87171;
-      --otp-bg: rgba(59,130,246,0.12);
+      --otp-bg: rgba(37,99,235,0.12);
       --otp-text: #60a5fa;
     }
     * { box-sizing: border-box; }
@@ -101,316 +119,228 @@ function renderHtml(mailDomain, initialAddress = "") {
       color: var(--text);
       min-height: 100vh;
       display: flex;
+      flex-direction: column;
     }
 
-    /* Layout: Sidebar & Main */
-    aside {
-      width: 240px;
-      background: var(--surface);
-      border-right: 1px solid var(--line);
-      display: flex;
-      flex-direction: column;
-      position: fixed;
-      top: 0;
-      bottom: 0;
-      left: 0;
-      z-index: 60;
-      transition: transform 0.2s ease;
-    }
-    aside.collapsed {
-      transform: translateX(-240px);
-    }
-    @media (max-width: 900px) {
-      aside {
-        transform: translateX(-240px);
-      }
-      aside.open {
-        transform: translateX(0);
-      }
-    }
-    .drawer-backdrop {
-      display: none;
-      position: fixed;
-      top: 0; left: 0; right: 0; bottom: 0;
-      background: rgba(0,0,0,0.5);
-      z-index: 55;
-    }
-    .drawer-backdrop.open {
-      display: block;
-    }
-
-    .aside-header {
-      padding: 16px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      border-bottom: 1px solid var(--line);
-    }
-    .aside-header h1 {
-      font-size: 16px;
-      margin: 0;
-      font-weight: 700;
-      letter-spacing: -0.01em;
-    }
-    .aside-menu {
-      padding: 14px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      flex: 1;
-    }
-    .menu-btn {
+    /* Container Ultra-Simpel 1 Kolom */
+    .app-container {
+      max-width: 580px;
       width: 100%;
-      background: transparent;
-      border: none;
-      color: var(--muted);
-      text-align: left;
-      padding: 10px 12px;
-      border-radius: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 8px;
-    }
-    .menu-btn:hover { background: var(--surface-2); color: var(--text); }
-    .menu-btn.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
-    .new-email-btn {
-      background: var(--accent);
-      color: #ffffff;
-      border: none;
-      border-radius: 10px;
-      padding: 11px 14px;
-      font-size: 13px;
-      font-weight: 600;
-      cursor: pointer;
-      margin: 0 12px 14px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 6px;
-      transition: opacity 0.15s;
-    }
-    .new-email-btn:hover { opacity: 0.9; }
-    .aside-footer {
-      padding: 14px 16px;
-      border-top: 1px solid var(--line);
-      font-size: 12px;
-      color: var(--muted);
-      line-height: 1.5;
-    }
-    .status-pill {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      color: var(--text);
-      font-weight: 500;
-      margin-bottom: 4px;
-    }
-    .dot {
-      width: 8px;
-      height: 8px;
-      border-radius: 50%;
-      background: var(--ok);
-      box-shadow: 0 0 8px var(--ok);
-    }
-
-    main {
-      flex: 1;
-      margin-left: 240px;
+      margin: 0 auto;
+      padding: 20px 16px 40px;
       display: flex;
       flex-direction: column;
-      min-height: 100vh;
-      transition: margin-left 0.2s ease;
-    }
-    main.expanded {
-      margin-left: 0;
-    }
-    @media (max-width: 900px) {
-      main { margin-left: 0; }
+      gap: 16px;
+      flex: 1;
     }
 
-    /* Top Appbar */
-    header.appbar {
-      height: 60px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--line);
+    /* Header Ringkas */
+    header.app-header {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 0 16px;
-      position: sticky;
-      top: 0;
-      z-index: 50;
+      padding: 4px 0 8px 0;
+      border-bottom: 1px solid var(--line);
     }
-    .appbar-left {
+    .brand-group {
       display: flex;
       align-items: center;
-      gap: 12px;
-      flex: 1;
-      max-width: 480px;
+      gap: 10px;
     }
-    .icon-btn {
-      background: transparent;
-      border: 1px solid var(--line);
-      color: var(--text);
-      width: 38px;
-      height: 38px;
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      cursor: pointer;
+    .brand-title {
       font-size: 16px;
-    }
-    .icon-btn:hover { background: var(--surface-2); border-color: var(--muted); }
-    .search-pill {
-      flex: 1;
-      background: var(--surface-2);
-      border: 1px solid var(--line);
-      border-radius: 999px;
-      padding: 0 14px;
-      display: flex;
-      align-items: center;
-      height: 38px;
-      gap: 8px;
-    }
-    .search-pill input {
-      background: transparent;
-      border: none;
-      color: var(--text);
-      outline: none;
-      font-size: 13px;
-      width: 100%;
-    }
-    .search-pill input::placeholder { color: var(--muted); }
-    .avatar-btn {
-      width: 36px;
-      height: 36px;
-      border-radius: 50%;
-      background: var(--accent);
-      color: #fff;
       font-weight: 700;
-      font-size: 14px;
-      border: none;
-      cursor: pointer;
-      display: flex;
+      letter-spacing: -0.01em;
+      margin: 0;
+      color: var(--text);
+    }
+    .status-badge {
+      display: inline-flex;
       align-items: center;
-      justify-content: center;
+      gap: 6px;
+      background: var(--surface);
+      border: 1px solid var(--line);
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--muted);
+    }
+    .dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--ok);
+      box-shadow: 0 0 6px var(--ok);
     }
 
-    /* Quick Address Bar */
-    .quick-addr-bar {
+    /* Kartu Alamat Email */
+    .card {
       background: var(--surface);
-      border-bottom: 1px solid var(--line);
-      padding: 10px 16px;
+      border: 1px solid var(--line);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card-label {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    .addr-box {
+      background: var(--bg);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: ui-monospace, monospace;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+      word-break: break-all;
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      transition: border-color 0.15s;
+    }
+    .addr-box:hover { border-color: var(--accent); }
+    .addr-actions {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: 8px;
+    }
+    @media(max-width: 480px) {
+      .addr-actions { grid-template-columns: 1fr; }
+    }
+    .btn {
+      background: var(--surface-2);
+      border: 1px solid var(--line);
+      color: var(--text);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .btn:hover { background: var(--line); border-color: var(--muted); }
+    .btn-primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #fff;
+    }
+    .btn-primary:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+    .btn-danger {
+      color: var(--danger);
+    }
+    .btn-danger:hover { background: rgba(248,113,113,0.1); border-color: var(--danger); }
+
+    /* Kartu Kode OTP Instan (#otpHeroCard) */
+    .otp-hero-card {
+      background: linear-gradient(135deg, rgba(37,99,235,0.18), var(--surface));
+      border: 1px solid var(--accent);
+      border-radius: 12px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .otp-hero-flex {
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
       flex-wrap: wrap;
     }
-    .addr-pill {
-      background: var(--surface-2);
-      border: 1px solid var(--line);
-      border-radius: 8px;
-      padding: 6px 12px;
+    .otp-big {
       font-family: ui-monospace, monospace;
-      font-size: 13px;
-      color: var(--accent);
-      cursor: pointer;
-      display: flex;
-      align-items: center;
-      gap: 8px;
+      font-size: 28px;
+      font-weight: 800;
+      color: var(--otp-text);
+      letter-spacing: 4px;
     }
-    .addr-pill:hover { border-color: var(--accent); }
-    .addr-actions {
-      display: flex;
-      gap: 8px;
-    }
-    button.btn-sm {
-      background: var(--surface-2);
-      border: 1px solid var(--line);
-      color: var(--text);
-      padding: 6px 10px;
-      border-radius: 6px;
+    .otp-meta {
       font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    button.btn-sm:hover { background: var(--line); }
-
-    /* Single-Pane Centered Container */
-    .container-body {
-      max-width: 880px;
-      width: 100%;
-      margin: 0 auto;
-      padding: 20px 16px;
-      flex: 1;
-      display: flex;
-      flex-direction: column;
+      color: var(--muted);
     }
 
-    /* Pane List */
-    .pane-list {
+    /* Kotak Masuk Privat */
+    .pane-box {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 12px;
       display: flex;
       flex-direction: column;
       overflow: hidden;
-      flex: 1;
+      min-height: 280px;
     }
     .pane-header {
       padding: 12px 16px;
+      background: var(--surface-2);
       border-bottom: 1px solid var(--line);
       display: flex;
       align-items: center;
       justify-content: space-between;
       font-size: 13px;
-      color: var(--muted);
-      background: var(--surface-2);
     }
-    .pane-header b { color: var(--text); }
     .mail-list {
+      display: flex;
+      flex-direction: column;
+      max-height: 420px;
       overflow-y: auto;
-      flex: 1;
+    }
+    .empty-state {
+      padding: 40px 20px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      text-align: center;
+      color: var(--muted);
+      gap: 8px;
     }
     .mail-item {
       padding: 12px 16px;
       border-bottom: 1px solid var(--line);
       cursor: pointer;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
       transition: background 0.1s;
     }
     .mail-item:hover { background: var(--surface-2); }
     .mail-item-top {
       display: flex;
       justify-content: space-between;
-      font-size: 11px;
+      font-size: 12px;
       color: var(--muted);
-      margin-bottom: 3px;
     }
     .mail-sender {
       font-weight: 600;
       color: var(--text);
-      font-size: 13px;
     }
     .mail-subject {
       font-size: 13px;
+      font-weight: 500;
       color: #cbd5e1;
-      margin-top: 2px;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .chip-otp {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      margin-top: 6px;
+      align-self: flex-start;
+      margin-top: 4px;
       background: var(--otp-bg);
-      border: 1px solid rgba(96, 165, 250, 0.4);
+      border: 1px solid rgba(96,165,250,0.3);
       color: var(--otp-text);
       padding: 2px 8px;
       border-radius: 6px;
@@ -418,99 +348,57 @@ function renderHtml(mailDomain, initialAddress = "") {
       font-size: 12px;
       font-weight: 700;
     }
-    .chip-otp:hover { background: rgba(59,130,246,0.25); }
+    .chip-otp:hover { background: rgba(37,99,235,0.25); }
 
-    /* Pane Reader */
+    /* Reader Pane (#readerPane) */
     .pane-reader {
       background: var(--surface);
       border: 1px solid var(--line);
       border-radius: 12px;
-      display: flex;
-      flex-direction: column;
-      overflow-y: auto;
-      padding: 20px;
-      flex: 1;
-    }
-    .reader-empty {
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      height: 100%;
-      color: var(--muted);
-      text-align: center;
-      padding: 40px;
-      gap: 12px;
-    }
-    .reader-header {
-      background: var(--surface-2);
-      border: 1px solid var(--line);
-      border-radius: 10px;
       padding: 16px;
-      margin-bottom: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
     }
-    .reader-toolbar {
+    .reader-topbar {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      border-bottom: 1px solid var(--line);
+      padding-bottom: 12px;
     }
-    .subject-title {
-      font-size: 18px;
+    .reader-title {
+      font-size: 16px;
       font-weight: 700;
-      margin: 0 0 8px 0;
+      margin: 0;
       color: var(--text);
-    }
-    .reader-meta {
-      font-size: 13px;
-      color: var(--muted);
-      line-height: 1.5;
-    }
-    .reader-meta b { color: var(--text); }
-    .big-otp-box {
-      background: var(--bg);
-      border: 1px solid var(--accent);
-      border-radius: 10px;
-      padding: 14px 16px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      margin-top: 12px;
-    }
-    .big-otp {
-      font-family: ui-monospace, monospace;
-      font-size: 28px;
-      font-weight: 800;
-      color: var(--accent);
-      letter-spacing: 0.1em;
     }
     iframe.reader-frame {
       width: 100%;
-      min-height: 400px;
+      min-height: 380px;
       border: 1px solid var(--line);
-      border-radius: 10px;
-      background: #ffffff;
-      flex: 1;
+      border-radius: 8px;
+      background: #fff;
     }
     pre.reader-text {
       background: var(--bg);
       border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 16px;
+      border-radius: 8px;
+      padding: 12px;
       color: var(--text);
       font-family: ui-monospace, monospace;
       font-size: 13px;
       white-space: pre-wrap;
       word-break: break-word;
-      line-height: 1.5;
+      margin: 0;
     }
 
-    /* Modal */
+    /* Modal Ganti Alamat */
     .modal-overlay {
       position: fixed;
       top: 0; left: 0; right: 0; bottom: 0;
       background: rgba(0,0,0,0.7);
-      z-index: 200;
+      z-index: 100;
       display: flex;
       align-items: center;
       justify-content: center;
@@ -518,28 +406,27 @@ function renderHtml(mailDomain, initialAddress = "") {
       pointer-events: none;
       transition: opacity 0.15s ease;
     }
-    .modal-overlay.open {
-      opacity: 1;
-      pointer-events: auto;
-    }
+    .modal-overlay.open { opacity: 1; pointer-events: auto; }
     .modal {
       background: var(--surface);
       border: 1px solid var(--line);
-      border-radius: 16px;
+      border-radius: 14px;
       width: 100%;
-      max-width: 420px;
-      padding: 24px;
-      box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.5);
+      max-width: 400px;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5);
     }
-    .modal h3 { margin: 0 0 16px 0; font-size: 18px; }
-    .custom-form {
+    .modal h3 { margin: 0; font-size: 16px; }
+    .custom-input-group {
       display: flex;
       gap: 8px;
-      margin-top: 12px;
     }
-    .custom-form input {
+    .custom-input-group input {
       flex: 1;
-      background: var(--surface-2);
+      background: var(--bg);
       border: 1px solid var(--line);
       border-radius: 8px;
       padding: 10px 12px;
@@ -547,26 +434,9 @@ function renderHtml(mailDomain, initialAddress = "") {
       font-size: 14px;
       outline: none;
     }
-    .custom-form input:focus { border-color: var(--accent); }
-    .divider {
-      text-align: center;
-      margin: 16px 0;
-      position: relative;
-      font-size: 12px;
-      color: var(--muted);
-    }
-    .divider::before, .divider::after {
-      content: "";
-      position: absolute;
-      top: 50%;
-      width: 42%;
-      height: 1px;
-      background: var(--line);
-    }
-    .divider::before { left: 0; }
-    .divider::after { right: 0; }
+    .custom-input-group input:focus { border-color: var(--accent); }
 
-    /* Toast */
+    /* Toast Notification */
     .toast {
       position: fixed;
       bottom: 24px;
@@ -593,125 +463,94 @@ function renderHtml(mailDomain, initialAddress = "") {
 </head>
 <body>
 
-  <!-- Drawer Backdrop for Mobile -->
-  <div class="drawer-backdrop" id="drawerBackdrop"></div>
-
-  <!-- Sidebar -->
-  <aside id="sidebar">
-    <div class="aside-header">
-      ${MUSE_LOGO_SVG}
-      <h1>MuseMail</h1>
-    </div>
-    <div style="padding: 14px 12px 0;">
-      <button class="new-email-btn" id="openNewModal">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
-        Email baru
-      </button>
-    </div>
-    <div class="aside-menu">
-      <button class="menu-btn active" id="tabInbox">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
-        Kotak Masuk
-      </button>
-      <button class="menu-btn" id="tabAll">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
-        Semua Email
-      </button>
-    </div>
-    <div class="aside-footer">
-      <div class="status-pill">
+  <div class="app-container">
+    <!-- Header Ringkas -->
+    <header class="app-header">
+      <div class="brand-group">
+        ${MUSE_LOGO_SVG}
+        <h1 class="brand-title">MuseMail</h1>
+      </div>
+      <div class="status-badge">
         <span class="dot"></span>
-        Status: Aktif
+        Aktif · 30 mnt
       </div>
-      <div>Domain: <b>${escHtml(mailDomain)}</b></div>
-      <div>Auto-refresh: 3 dtk</div>
-    </div>
-  </aside>
-
-  <!-- Main App View -->
-  <main id="mainContent">
-    <!-- Appbar -->
-    <header class="appbar">
-      <div class="appbar-left">
-        <button class="icon-btn" id="sidebarToggle" title="Toggle Sidebar">
-          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="3" y1="12" x2="21" y2="12"></line><line x1="3" y1="6" x2="21" y2="6"></line><line x1="3" y1="18" x2="21" y2="18"></line></svg>
-        </button>
-        <div class="search-pill">
-          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" color="var(--muted)"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>
-          <input type="text" id="searchInput" placeholder="Cari pengirim, subjek, atau OTP..." />
-        </div>
-      </div>
-      <button class="avatar-btn" id="avatarBtn" title="Akun & Alamat">M</button>
     </header>
 
-    <!-- Quick Address Bar -->
-    <div class="quick-addr-bar">
-      <div class="addr-pill" id="copyAddrPill" title="Klik untuk salin alamat">
-        <span id="currentAddrDisplay">memuat...</span>
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+    <!-- Kartu Alamat Email (Fokus #1) -->
+    <div class="card">
+      <div class="card-label">Alamat Email Sementara</div>
+      <div class="addr-box" id="addrBox" title="Klik untuk menyalin">
+        <span id="addrText">memuat...</span>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" color="var(--muted)"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
       </div>
       <div class="addr-actions">
-        <button class="btn-sm" id="btnCopyQuick">Salin</button>
-        <button class="btn-sm" id="btnRandomQuick">Acak</button>
-        <button class="btn-sm" id="btnCustomQuick">Kustom</button>
+        <button class="btn btn-primary" id="btnCopyEmail">📋 Salin Email</button>
+        <button class="btn" id="btnRandomEmail">🎲 Acak</button>
+        <button class="btn" id="btnChangeEmail">✏️ Ganti</button>
       </div>
     </div>
 
-    <!-- Container Body (Single-Pane Toggle) -->
-    <div class="container-body">
-      <!-- Mail List Pane -->
-      <div class="pane-list" id="listPane">
-        <div class="pane-header">
-          <div><b id="listTitle">Kotak Masuk</b> <span id="countBadge">(0)</span></div>
-          <div style="display:flex; gap:6px;">
-            <button class="btn-sm" id="btnRefresh" title="Refresh">Refresh</button>
-            <button class="btn-sm" id="btnClearInbox" title="Hapus Inbox">Hapus</button>
-          </div>
+    <!-- Kartu Kode OTP Instan (Fokus #2 - Otomatis Tampil Saat Ada Pesan Ber-OTP) -->
+    <div class="otp-hero-card" id="otpHeroCard" style="display:none;">
+      <div class="card-label" style="color:var(--otp-text);">Kode OTP Terbaru Terdeteksi</div>
+      <div class="otp-hero-flex">
+        <div>
+          <div class="otp-big" id="otpHeroValue">---</div>
+          <div class="otp-meta" id="otpHeroMeta">Pengirim & waktu</div>
         </div>
-        <div class="mail-list" id="mailList">
-          <div class="reader-empty">Belum ada email masuk.</div>
-        </div>
-      </div>
-
-      <!-- Mail Reader Pane -->
-      <div class="pane-reader" id="readerPane" style="display:none;">
-        <div class="reader-header">
-          <div class="reader-toolbar">
-            <button class="btn-sm" id="btnBackList">← Kembali</button>
-            <div style="font-size:12px; color:var(--muted);" id="readerTime"></div>
-            <button class="btn-sm danger" id="btnDeleteMail">Hapus</button>
-          </div>
-          <h2 class="subject-title" id="readerSubject">Subjek Email</h2>
-          <div class="reader-meta">
-            <div><b>Dari:</b> <span id="readerSender"></span></div>
-            <div><b>Kepada:</b> <span id="readerRecipient"></span></div>
-          </div>
-          <div class="big-otp-box" id="readerOtpBox" style="display:none;">
-            <div>
-              <div style="font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:0.05em;">Kode OTP</div>
-              <div class="big-otp" id="readerOtpValue"></div>
-            </div>
-            <button class="new-email-btn" id="btnCopyReaderOtp" style="margin:0; padding:8px 14px;">Salin OTP</button>
-          </div>
-        </div>
-        <div id="readerBodyContainer" style="flex:1; display:flex; flex-direction:column;"></div>
+        <button class="btn btn-primary" id="btnCopyOtpHero">🔑 Salin Kode</button>
       </div>
     </div>
-  </main>
 
-  <!-- Modal New Address -->
-  <div class="modal-overlay" id="modalOverlay">
+    <!-- Kotak Masuk Privat -->
+    <div class="pane-box" id="listPane">
+      <div class="pane-header">
+        <div><b>Kotak Masuk</b> <span id="countBadge" style="color:var(--muted);">(0)</span></div>
+        <div style="display:flex; gap:6px;">
+          <button class="btn" id="btnRefresh" style="padding:6px 10px; font-size:12px;">↻</button>
+          <button class="btn btn-danger" id="btnClearInbox" style="padding:6px 10px; font-size:12px;" title="Hapus semua pesan alamat ini">🗑</button>
+        </div>
+      </div>
+      <div class="mail-list" id="mailList">
+        <div class="empty-state">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" color="var(--accent)"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+          <div>Menunggu email masuk...</div>
+          <div style="font-size:12px;">Pesan otomatis hilang setelah 30 menit.</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Reader Single-Pane -->
+    <div class="pane-reader" id="readerPane" style="display:none;">
+      <div class="reader-topbar">
+        <button class="btn" id="btnBackList">← Kembali</button>
+        <div style="display:flex; gap:8px;">
+          <button class="btn btn-primary" id="btnReaderOtp" style="display:none;">🔑 Salin Kode</button>
+          <button class="btn btn-danger" id="btnDeleteMail">Hapus</button>
+        </div>
+      </div>
+      <div>
+        <h2 class="reader-title" id="readerSubject">Subjek</h2>
+        <div style="font-size:12px; color:var(--muted); margin-top:4px;">
+          Dari: <b id="readerSender" style="color:var(--text);"></b> · <span id="readerTime"></span>
+        </div>
+      </div>
+      <div id="readerBodyContainer" style="flex:1; display:flex; flex-direction:column;"></div>
+    </div>
+  </div>
+
+  <!-- Modal Ganti Alamat -->
+  <div class="modal-overlay" id="modalModal">
     <div class="modal">
-      <h3>Buat Alamat Email Baru</h3>
-      <button class="new-email-btn" id="modalRandomBtn" style="width:100%; margin:0 0 14px 0;">Buat Alamat Acak</button>
-      <div class="divider">atau pakai nama sendiri</div>
-      <div class="custom-form">
-        <input type="text" id="customNameInput" placeholder="nama_anda" />
-        <span style="display:flex; align-items:center; color:var(--muted); font-size:13px;">@${escHtml(mailDomain)}</span>
+      <h3>Ganti Alamat Email</h3>
+      <div style="font-size:13px; color:var(--muted);">Masukkan nama kotak masuk yang diinginkan:</div>
+      <div class="custom-input-group">
+        <input type="text" id="customInput" placeholder="nama_anda" />
+        <span style="display:flex; align-items:center; color:var(--muted); font-size:13px; font-family:ui-monospace, monospace;">@${escHtml(mailDomain)}</span>
       </div>
-      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:16px;">
-        <button class="btn-sm" id="modalCloseBtn">Batal</button>
-        <button class="new-email-btn" id="modalSubmitBtn" style="margin:0; padding:8px 16px;">Pakai</button>
+      <div style="display:flex; justify-content:flex-end; gap:8px; margin-top:4px;">
+        <button class="btn" id="modalCancel">Batal</button>
+        <button class="btn btn-primary" id="modalSubmit">Pakai Alamat</button>
       </div>
     </div>
   </div>
@@ -721,10 +560,8 @@ function renderHtml(mailDomain, initialAddress = "") {
   <script>
     const DOMAIN = ${safeJson(mailDomain)};
     let currentAddress = ${safeJson(initialAddress)} || localStorage.getItem("muse_addr") || randomEmail();
-    let currentTab = "inbox";
-    let searchQuery = "";
-    let selectedMailId = null;
     let messages = [];
+    let selectedMail = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -747,160 +584,183 @@ function renderHtml(mailDomain, initialAddress = "") {
       return res + "@" + DOMAIN;
     }
 
+    function calcRemainingMins(receivedAt) {
+      const elapsedMs = Date.now() - Number(receivedAt);
+      const remainingMs = (30 * 60 * 1000) - elapsedMs;
+      const mins = Math.max(1, Math.ceil(remainingMs / 60000));
+      return mins;
+    }
+
     function updateAddress(addr, save = true) {
       let clean = addr.trim().toLowerCase();
       if (!clean.includes("@")) clean = clean + "@" + DOMAIN;
       currentAddress = clean;
       if (save) localStorage.setItem("muse_addr", currentAddress);
-      $("currentAddrDisplay").textContent = currentAddress;
-      $("avatarBtn").textContent = currentAddress.charAt(0).toUpperCase();
+      $("addrText").textContent = currentAddress;
       history.replaceState(null, "", "/" + currentAddress);
       loadMessages();
     }
 
     updateAddress(currentAddress, false);
 
-    // Sidebar & Mobile Drawer Toggle
-    function toggleSidebar() {
-      if (window.innerWidth <= 900) {
-        $("sidebar").classList.toggle("open");
-        $("drawerBackdrop").classList.toggle("open");
-      } else {
-        $("sidebar").classList.toggle("collapsed");
-        $("mainContent").classList.toggle("expanded");
-      }
-    }
-
-    $("sidebarToggle").addEventListener("click", toggleSidebar);
-    $("drawerBackdrop").addEventListener("click", toggleSidebar);
-
-    function closeDrawerMobile() {
-      if (window.innerWidth <= 900) {
-        $("sidebar").classList.remove("open");
-        $("drawerBackdrop").classList.remove("open");
-      }
-    }
-
-    // Tab switching
-    $("tabInbox").addEventListener("click", () => {
-      currentTab = "inbox";
-      $("tabInbox").classList.add("active");
-      $("tabAll").classList.remove("active");
-      $("listTitle").textContent = "Kotak Masuk";
-      closeDrawerMobile();
-      loadMessages();
-    });
-
-    $("tabAll").addEventListener("click", () => {
-      currentTab = "all";
-      $("tabAll").classList.add("active");
-      $("tabInbox").classList.remove("active");
-      $("listTitle").textContent = "Semua Email";
-      closeDrawerMobile();
-      loadMessages();
-    });
-
-    $("openNewModal").addEventListener("click", () => {
-      closeDrawerMobile();
-      $("modalOverlay").classList.add("open");
-      $("customNameInput").focus();
-    });
-
-    // Copy address actions
-    async function copyCurrentAddr() {
+    async function copyText(text, successMsg) {
       try {
-        await navigator.clipboard.writeText(currentAddress);
-        toast("Alamat disalin: " + currentAddress);
+        await navigator.clipboard.writeText(text);
+        toast(successMsg);
       } catch {
-        toast("Gagal menyalin");
+        toast("Gagal menyalin ke clipboard");
       }
     }
-    $("copyAddrPill").addEventListener("click", copyCurrentAddr);
-    $("btnCopyQuick").addEventListener("click", copyCurrentAddr);
 
-    $("btnRandomQuick").addEventListener("click", () => {
+    // Event Listeners Alamat
+    const copyAddrHandler = () => {
+      copyText(currentAddress, "✓ Tersalin!");
+      const btn = $("btnCopyEmail");
+      const origText = btn.textContent;
+      btn.textContent = "✓ Tersalin!";
+      btn.style.background = "var(--ok)";
+      btn.style.borderColor = "var(--ok)";
+      btn.style.color = "#141619";
+      setTimeout(() => {
+        btn.textContent = origText;
+        btn.style.background = "";
+        btn.style.borderColor = "";
+        btn.style.color = "";
+      }, 1500);
+    };
+
+    $("addrBox").addEventListener("click", copyAddrHandler);
+    $("btnCopyEmail").addEventListener("click", copyAddrHandler);
+
+    $("btnRandomEmail").addEventListener("click", () => {
       updateAddress(randomEmail());
       toast("Alamat baru dibuat");
     });
 
-    $("btnCustomQuick").addEventListener("click", () => {
-      $("modalOverlay").classList.add("open");
-      $("customNameInput").focus();
+    $("btnChangeEmail").addEventListener("click", () => {
+      $("modalModal").classList.add("open");
+      $("customInput").value = currentAddress.split("@")[0];
+      $("customInput").focus();
     });
 
-    $("modalCloseBtn").addEventListener("click", () => {
-      $("modalOverlay").classList.remove("open");
+    $("modalCancel").addEventListener("click", () => {
+      $("modalModal").classList.remove("open");
     });
 
-    $("modalRandomBtn").addEventListener("click", () => {
-      updateAddress(randomEmail());
-      $("modalOverlay").classList.remove("open");
-      toast("Alamat baru dibuat");
-    });
-
-    $("modalSubmitBtn").addEventListener("click", () => {
-      const name = $("customNameInput").value.trim();
-      if (!name) return toast("Nama tidak boleh kosong");
-      updateAddress(name + "@" + DOMAIN);
-      $("modalOverlay").classList.remove("open");
-      $("customNameInput").value = "";
+    $("modalSubmit").addEventListener("click", () => {
+      const val = $("customInput").value.trim();
+      if (!val) return toast("Nama tidak boleh kosong");
+      updateAddress(val + "@" + DOMAIN);
+      $("modalModal").classList.remove("open");
       toast("Alamat diperbarui");
     });
 
-    // Search input
-    $("searchInput").addEventListener("input", (e) => {
-      searchQuery = e.target.value.trim().toLowerCase();
-      renderMailList();
+    $("btnRefresh").addEventListener("click", loadMessages);
+
+    $("btnClearInbox").addEventListener("click", async () => {
+      if (!confirm("Hapus semua pesan di alamat ini?")) return;
+      try {
+        const res = await fetch(\`/api/inbox?to=\${encodeURIComponent(currentAddress)}\`, { method: "DELETE" });
+        const data = await res.json();
+        if (data.ok) {
+          toast("Inbox dibersihkan");
+          selectedMail = null;
+          $("readerPane").style.display = "none";
+          $("listPane").style.display = "flex";
+          loadMessages();
+        }
+      } catch {
+        toast("Gagal membersihkan inbox");
+      }
     });
 
-    // API Fetch
+    $("btnBackList").addEventListener("click", () => {
+      $("readerPane").style.display = "none";
+      $("listPane").style.display = "flex";
+      selectedMail = null;
+    });
+
+    $("btnDeleteMail").addEventListener("click", async () => {
+      if (!selectedMail) return;
+      try {
+        const res = await fetch(\`/api/messages/\${selectedMail.id}?to=\${encodeURIComponent(currentAddress)}\`, { method: "DELETE" });
+        const data = await res.json();
+        if (data.ok) {
+          toast("Email dihapus");
+          selectedMail = null;
+          $("readerPane").style.display = "none";
+          $("listPane").style.display = "flex";
+          loadMessages();
+        }
+      } catch {
+        toast("Gagal menghapus email");
+      }
+    });
+
     async function loadMessages() {
       try {
-        let url = new URL("/api/messages", location.origin);
-        url.searchParams.set("limit", "50");
-        if (currentTab === "inbox") {
-          url.searchParams.set("to", currentAddress);
-        }
-        const res = await fetch(url, { cache: "no-store" });
+        const res = await fetch(\`/api/messages?to=\${encodeURIComponent(currentAddress)}&limit=50\`, { cache: "no-store" });
         const data = await res.json();
         if (data.ok) {
           messages = data.messages || [];
-          renderMailList();
+          renderUI();
         }
       } catch (err) {
         console.error("Gagal memuat pesan:", err);
       }
     }
 
-    function renderMailList() {
-      const listEl = $("mailList");
-      let filtered = messages;
-      if (searchQuery) {
-        filtered = messages.filter(m =>
-          (m.sender && m.sender.toLowerCase().includes(searchQuery)) ||
-          (m.subject && m.subject.toLowerCase().includes(searchQuery)) ||
-          (m.otp_code && m.otp_code.toLowerCase().includes(searchQuery)) ||
-          (m.recipient && m.recipient.toLowerCase().includes(searchQuery))
-        );
+    function renderUI() {
+      $("countBadge").textContent = "(" + messages.length + ")";
+
+      // Cek OTP Hero Card (pesan terbaru yang memiliki otp_code)
+      const latestOtpMsg = messages.find(m => m.otp_code && m.otp_code.trim().length > 0);
+      const heroCard = $("otpHeroCard");
+      if (latestOtpMsg) {
+        heroCard.style.display = "flex";
+        $("otpHeroValue").textContent = latestOtpMsg.otp_code;
+        const minsLeft = calcRemainingMins(latestOtpMsg.received_at);
+        $("otpHeroMeta").textContent = \`Dari \${(latestOtpMsg.sender || "").split("@")[0]} · Hilang dalam \${minsLeft} mnt\`;
+        $("btnCopyOtpHero").onclick = () => {
+          copyText(latestOtpMsg.otp_code, "✓ Kode Disalin!");
+          const btn = $("btnCopyOtpHero");
+          const orig = btn.textContent;
+          btn.textContent = "✓ Kode Disalin!";
+          btn.style.background = "var(--ok)";
+          btn.style.color = "#141619";
+          setTimeout(() => {
+            btn.textContent = orig;
+            btn.style.background = "";
+            btn.style.color = "";
+          }, 1500);
+        };
+      } else {
+        heroCard.style.display = "none";
       }
 
-      $("countBadge").textContent = "(" + filtered.length + ")";
-
-      if (filtered.length === 0) {
-        listEl.innerHTML = \`<div class="reader-empty"><div>Belum ada email masuk.</div><div style="font-size:12px; opacity:0.7">Kirim email ke \${esc(currentAddress)}</div></div>\`;
+      const listEl = $("mailList");
+      if (messages.length === 0) {
+        listEl.innerHTML = \`
+          <div class="empty-state">
+            <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" color="var(--accent)"><path d="M4 4h16c1.1 0 2 .9 2 2v12c0 1.1-.9 2-2 2H4c-1.1 0-2-.9-2-2V6c0-1.1.9-2 2-2z"></path><polyline points="22,6 12,13 2,6"></polyline></svg>
+            <div>Menunggu email masuk...</div>
+            <div style="font-size:12px;">Pesan otomatis hilang setelah 30 menit.</div>
+          </div>
+        \`;
         return;
       }
 
-      listEl.innerHTML = filtered.map(m => {
+      listEl.innerHTML = messages.map(m => {
         const timeStr = new Date(Number(m.received_at)).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        const minsLeft = calcRemainingMins(m.received_at);
         return \`
           <div class="mail-item" data-id="\${m.id}">
             <div class="mail-item-top">
-              <span class="mail-sender">\${esc(m.sender).split("@")[0]}</span>
-              <span>\${timeStr}</span>
+              <span class="mail-sender">\${esc(m.sender.split("@")[0])}</span>
+              <span>\${timeStr} (\${minsLeft} mnt)</span>
             </div>
             <div class="mail-subject">\${esc(m.subject || "(Tanpa subjek)")}</div>
-            \${m.otp_code ? \`<div class="chip-otp" data-otp="\${esc(m.otp_code)}">OTP: \${esc(m.otp_code)}</div>\` : ""}
+            \${m.otp_code ? \`<div class="chip-otp" data-otp="\${esc(m.otp_code)}">Salin OTP: \${esc(m.otp_code)}</div>\` : ""}
           </div>
         \`;
       }).join("");
@@ -910,46 +770,43 @@ function renderHtml(mailDomain, initialAddress = "") {
         el.addEventListener("click", (e) => {
           if (e.target.classList.contains("chip-otp")) {
             e.stopPropagation();
-            navigator.clipboard.writeText(e.target.dataset.otp);
-            toast("OTP " + e.target.dataset.otp + " disalin!");
+            copyText(e.target.dataset.otp, "✓ OTP " + e.target.dataset.otp + " Disalin!");
             return;
           }
-          selectMail(id);
+          selectMessage(id);
         });
       });
     }
 
-    async function selectMail(id) {
-      selectedMailId = id;
+    async function selectMessage(id) {
       try {
-        const res = await fetch(\`/api/messages/\${id}\`, { cache: "no-store" });
+        const res = await fetch(\`/api/messages/\${id}?to=\${encodeURIComponent(currentAddress)}\`, { cache: "no-store" });
         const data = await res.json();
         if (data.ok) {
-          renderReader(data.message);
+          selectedMail = data.message;
+          renderReader(selectedMail);
           $("listPane").style.display = "none";
           $("readerPane").style.display = "flex";
         }
       } catch {
-        toast("Gagal memuat detail email");
+        toast("Gagal membuka pesan");
       }
     }
 
     function renderReader(m) {
       $("readerSubject").textContent = m.subject || "(Tanpa subjek)";
       $("readerSender").textContent = m.sender;
-      $("readerRecipient").textContent = m.recipient;
-      $("readerTime").textContent = new Date(Number(m.received_at)).toLocaleString("id-ID");
+      const minsLeft = calcRemainingMins(m.received_at);
+      $("readerTime").textContent = new Date(Number(m.received_at)).toLocaleString("id-ID") + \` (Hilang dalam \${minsLeft} mnt)\`;
 
-      const otpBox = $("readerOtpBox");
+      const otpBtn = $("btnReaderOtp");
       if (m.otp_code) {
-        otpBox.style.display = "flex";
-        $("readerOtpValue").textContent = m.otp_code;
-        $("btnCopyReaderOtp").onclick = () => {
-          navigator.clipboard.writeText(m.otp_code);
-          toast("OTP " + m.otp_code + " disalin!");
+        otpBtn.style.display = "inline-flex";
+        otpBtn.onclick = () => {
+          copyText(m.otp_code, "✓ Kode " + m.otp_code + " Disalin!");
         };
       } else {
-        otpBox.style.display = "none";
+        otpBtn.style.display = "none";
       }
 
       const bodyContainer = $("readerBodyContainer");
@@ -961,34 +818,6 @@ function renderHtml(mailDomain, initialAddress = "") {
       }
     }
 
-    $("btnBackList").addEventListener("click", () => {
-      $("readerPane").style.display = "none";
-      $("listPane").style.display = "flex";
-      selectedMailId = null;
-    });
-
-    $("btnDeleteMail").addEventListener("click", async () => {
-      if (!selectedMailId) return;
-      await fetch(\`/api/messages/\${selectedMailId}\`, { method: "DELETE" });
-      selectedMailId = null;
-      $("readerPane").style.display = "none";
-      $("listPane").style.display = "flex";
-      toast("Email dihapus");
-      loadMessages();
-    });
-
-    $("btnRefresh").addEventListener("click", loadMessages);
-
-    $("btnClearInbox").addEventListener("click", async () => {
-      if (!confirm("Hapus semua email di inbox ini?")) return;
-      let url = new URL("/api/inbox", location.origin);
-      if (currentTab === "inbox") url.searchParams.set("to", currentAddress);
-      await fetch(url, { method: "DELETE" });
-      selectedMailId = null;
-      toast("Inbox dibersihkan");
-      loadMessages();
-    });
-
     loadMessages();
     setInterval(loadMessages, 3000);
   </script>
@@ -997,6 +826,10 @@ function renderHtml(mailDomain, initialAddress = "") {
 }
 
 export default {
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(purgeExpired(env));
+  },
+
   async email(message, env, ctx) {
     const rawBuffer = await new Response(message.raw).arrayBuffer();
     const parser = new PostalMime();
@@ -1010,18 +843,14 @@ export default {
     const otpCode = extractOtp(`${subject}\n${bodyText}\n${bodyHtml}`);
     const receivedAt = Date.now();
 
+    ctx.waitUntil(purgeExpired(env));
+
     await env.DB.prepare(
       `INSERT INTO emails (recipient, sender, subject, body_text, body_html, otp_code, received_at)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
       .bind(recipient, sender, subject, bodyText, bodyHtml, otpCode, receivedAt)
       .run();
-
-    const retentionDays = Math.max(1, Number(env.RETENTION_DAYS || 7));
-    const cutoff = receivedAt - retentionDays * 86400 * 1000;
-    ctx.waitUntil(
-      env.DB.prepare(`DELETE FROM emails WHERE received_at < ?`).bind(cutoff).run()
-    );
 
     if (env.BACKUP_GMAIL) {
       try {
@@ -1032,7 +861,7 @@ export default {
     }
   },
 
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
@@ -1040,6 +869,8 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
     const mailDomain = env.MAIL_DOMAIN || "musechiper.my.id";
+
+    ctx.waitUntil(purgeExpired(env));
 
     try {
       if (path === "/favicon.svg") {
@@ -1086,40 +917,29 @@ export default {
       }
 
       if (path === "/api/health" && request.method === "GET") {
-        const row = await env.DB.prepare("SELECT COUNT(*) AS count FROM emails").first();
         return json({
           ok: true,
           domain: mailDomain,
-          backup_gmail: env.BACKUP_GMAIL || null,
-          total_emails: row?.count ?? 0,
+          ttl_minutes: 30,
         });
       }
 
       if (path === "/api/messages" && request.method === "GET") {
         const to = (url.searchParams.get("to") || "").trim().toLowerCase();
-        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 30)));
-
-        let rows;
-        if (to) {
-          const pattern = to.includes("@") ? to : `%${escapeSqlLike(to)}%`;
-          const stmt = to.includes("@")
-            ? env.DB.prepare(
-                `SELECT id, recipient, sender, subject, otp_code, received_at
-                 FROM emails WHERE recipient = ? ORDER BY received_at DESC LIMIT ?`
-              ).bind(to, limit)
-            : env.DB.prepare(
-                `SELECT id, recipient, sender, subject, otp_code, received_at
-                 FROM emails WHERE recipient LIKE ? ESCAPE '\\' ORDER BY received_at DESC LIMIT ?`
-              ).bind(pattern, limit);
-          rows = await stmt.all();
-        } else {
-          rows = await env.DB.prepare(
-            `SELECT id, recipient, sender, subject, otp_code, received_at
-             FROM emails ORDER BY received_at DESC LIMIT ?`
-          )
-            .bind(limit)
-            .all();
+        if (!isValidEmail(to)) {
+          return json({ ok: false, error: "to parameter required", messages: [] }, 400);
         }
+        const rawLimit = Number(url.searchParams.get("limit"));
+        const limit = Math.min(100, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 30));
+        const cutoff = ttlCutoff();
+
+        const rows = await env.DB.prepare(
+          `SELECT id, recipient, sender, subject, otp_code, received_at
+           FROM emails WHERE lower(recipient) = lower(?) AND received_at >= ?
+           ORDER BY received_at DESC LIMIT ?`
+        )
+          .bind(to, cutoff, limit)
+          .all();
 
         return json({ ok: true, messages: rows.results || [] });
       }
@@ -1127,34 +947,55 @@ export default {
       const detailMatch = path.match(/^\/api\/messages\/(\d+)$/);
       if (detailMatch && request.method === "GET") {
         const id = Number(detailMatch[1]);
+        const to = (url.searchParams.get("to") || "").trim().toLowerCase();
+        if (!isValidEmail(to)) {
+          return json({ ok: false, error: "to parameter required" }, 400);
+        }
+        const cutoff = ttlCutoff();
+
         const row = await env.DB.prepare(
           `SELECT id, recipient, sender, subject, body_text, body_html, otp_code, received_at
-           FROM emails WHERE id = ?`
+           FROM emails WHERE id = ? AND lower(recipient) = lower(?) AND received_at >= ?`
         )
-          .bind(id)
+          .bind(id, to, cutoff)
           .first();
-        if (!row) return json({ ok: false, error: "Email tidak ditemukan" }, 404);
+
+        if (!row) return json({ ok: false, error: "Email tidak ditemukan atau kadaluarsa" }, 404);
         return json({ ok: true, message: row });
       }
 
       if (detailMatch && request.method === "DELETE") {
         const id = Number(detailMatch[1]);
-        await env.DB.prepare(`DELETE FROM emails WHERE id = ?`).bind(id).run();
+        const to = (url.searchParams.get("to") || "").trim().toLowerCase();
+        if (!isValidEmail(to)) {
+          return json({ ok: false, error: "to parameter required" }, 400);
+        }
+
+        await env.DB.prepare(
+          `DELETE FROM emails WHERE id = ? AND lower(recipient) = lower(?)`
+        )
+          .bind(id, to)
+          .run();
         return json({ ok: true, deleted: id });
       }
 
       if (path === "/api/otp" && request.method === "GET") {
         const to = (url.searchParams.get("to") || "").trim().toLowerCase();
-        const since = Number(url.searchParams.get("since") || 0);
-        if (!to) return json({ ok: false, error: "Parameter 'to' wajib diisi" }, 400);
+        const rawSince = Number(url.searchParams.get("since"));
+        const since = Number.isFinite(rawSince) ? rawSince : 0;
+        if (!isValidEmail(to)) {
+          return json({ ok: false, error: "to parameter required" }, 400);
+        }
+
+        const cutoff = Math.max(ttlCutoff(), since);
 
         const row = await env.DB.prepare(
           `SELECT id, recipient, sender, subject, otp_code, received_at
            FROM emails
-           WHERE recipient = ? AND received_at >= ? AND otp_code IS NOT NULL AND otp_code != ''
+           WHERE lower(recipient) = lower(?) AND received_at >= ? AND otp_code IS NOT NULL AND otp_code != ''
            ORDER BY received_at DESC LIMIT 1`
         )
-          .bind(to, since)
+          .bind(to, cutoff)
           .first();
 
         if (!row) {
@@ -1173,11 +1014,10 @@ export default {
 
       if (path === "/api/inbox" && request.method === "DELETE") {
         const to = (url.searchParams.get("to") || "").trim().toLowerCase();
-        if (to) {
-          await env.DB.prepare(`DELETE FROM emails WHERE recipient = ?`).bind(to).run();
-        } else {
-          await env.DB.prepare(`DELETE FROM emails`).run();
+        if (!isValidEmail(to)) {
+          return json({ ok: false, error: "to parameter required" }, 400);
         }
+        await env.DB.prepare(`DELETE FROM emails WHERE lower(recipient) = lower(?)`).bind(to).run();
         return json({ ok: true });
       }
 
