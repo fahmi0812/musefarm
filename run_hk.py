@@ -35,7 +35,8 @@ def main() -> int:
         print("""Usage: run_hk.py [options]
 Options:
   --times <N>            Number of rounds (default: 1)
-  --country <COUNTRY>    Country code/auto (default: auto or SHIFTER_COUNTRY)
+  --country <COUNTRY>    Country code/auto/direct (default: auto or SHIFTER_COUNTRY)
+  --proxy <URL>          Custom proxy URL (default: PROXY_URL env)
   --par, --parallel      Run in parallel
   --concurrency <N>      Concurrency level (default: 4)
   --headless             Run headless
@@ -50,6 +51,7 @@ Options:
 
     times = int(_arg_val("--times", "1"))
     country = _arg_val("--country", os.getenv("SHIFTER_COUNTRY", "auto")).strip()
+    proxy_url = _arg_val("--proxy", os.getenv("PROXY_URL", "")).strip()
     keep = "--keep" in sys.argv
     par = "--par" in sys.argv or "--parallel" in sys.argv
     headless = "--headless" in sys.argv
@@ -92,6 +94,7 @@ Options:
         target_url=target_url,
         invite_code=invite_code,
         job_id=job_id,
+        proxy_url=proxy_url,
         on_round_done=on_round_done,
     )
 

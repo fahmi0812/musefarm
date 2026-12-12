@@ -242,6 +242,7 @@ def invite_confirm_keyboard() -> dict:
 
 COUNTRY_LABELS = {
     "auto": "🔄 Otomatis (5 Negara)",
+    "direct": "🔌 Langsung / VPN",
     "us": "🇺🇸 Amerika",
     "sg": "🇸🇬 Singapura",
     "au": "🇦🇺 Australia",
@@ -258,7 +259,10 @@ def country_keyboard(state: dict) -> dict:
 
     return {
         "inline_keyboard": [
-            [{"text": _lbl("auto"), "callback_data": "set_country:auto"}],
+            [
+                {"text": _lbl("auto"), "callback_data": "set_country:auto"},
+                {"text": _lbl("direct"), "callback_data": "set_country:direct"},
+            ],
             [
                 {"text": _lbl("us"), "callback_data": "set_country:us"},
                 {"text": _lbl("sg"), "callback_data": "set_country:sg"},
@@ -300,6 +304,8 @@ def main_menu_text(state: dict) -> str:
     hl_lbl = "Aktif" if state.get("headless", True) else "Nonaktif"
     country_val = state.get("country", "auto")
     country_name = COUNTRY_LABELS.get(country_val, country_val.upper())
+    proxy_env = os.environ.get("PROXY_URL", "").strip()
+    proxy_info = "\n🌐 Proxy Custom: Aktif (hemat kuota)" if proxy_env else ""
     code_info = f"\n🎟 Kode: {state['last_invite_code']}" if state.get("last_invite_code") else ""
     return (
         "🤖 Asisten Registrasi Muse\n"
@@ -308,6 +314,7 @@ def main_menu_text(state: dict) -> str:
         f"Domain: {domain}\n"
         f"Mode Cepat: {mode_lbl} | Latar Belakang: {hl_lbl}\n"
         f"🌍 Jalur: {country_name}"
+        f"{proxy_info}"
         f"{code_info}\n\n"
         "Pilih menu di bawah atau ketik kode undangan Anda:"
     )
@@ -536,9 +543,11 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
             else:
                 conc = max(1, conc)
 
+            country_val = state.get("country", "auto")
             cmd = [
                 sys.executable, "-u", str(BASE / "run_hk.py"),
                 "--times", str(rounds),
+                "--country", country_val,
                 "--concurrency", str(conc),
                 "--job-id", job_id,
                 "--json-progress",
@@ -638,7 +647,23 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
         with JOB_LOCK:
             was_cancelled = JOB_INFO.get("cancelled", False)
 
-        new_ready, new_wl = muse_store.by_job(job_id, country="hk")
+        new_ready_map = {}
+        new_wl_map = {}
+        for c_code in ("direct", "us", "sg", "au", "kr", "hk"):
+            try:
+                r_list, w_list = muse_store.by_job(job_id, country=c_code)
+                for acc in r_list:
+                    em = acc.get("email")
+                    if em:
+                        new_ready_map[em] = acc
+                for acc in w_list:
+                    em = acc.get("email")
+                    if em:
+                        new_wl_map[em] = acc
+            except Exception:
+                pass
+        new_ready = list(new_ready_map.values())
+        new_wl = list(new_wl_map.values())
         elapsed = int(time.time() - JOB_INFO["started_at"])
         if was_cancelled:
             lines = [
@@ -873,7 +898,7 @@ def handle_callback(cb: dict, state: dict) -> None:
 
     if data.startswith("set_country:"):
         val = data.split(":")[-1].strip().lower()
-        if val in ("auto", "us", "sg", "au", "kr", "hk"):
+        if val in ("auto", "direct", "us", "sg", "au", "kr", "hk"):
             with STATE_LOCK:
                 state["country"] = val
                 save_state(state)

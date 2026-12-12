@@ -114,8 +114,38 @@ def rand_identity() -> tuple[str, str, str, str, str]:
     return first, last, month, str(random.randint(3, 27)), str(random.randint(1988, 2003))
 
 
+def _parse_proxy_config(proxy_url: str, country: str = "") -> dict | None:
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    try:
+        session_id = "".join(random.choices(string.ascii_lowercase + string.digits, k=8))
+        c_sub = (country or "us").strip().lower()
+        if c_sub in ("auto", "direct", ""):
+            c_sub = "us"
+        formatted = raw.replace("{session}", session_id).replace("{country}", c_sub)
+        if "://" not in formatted:
+            formatted = "http://" + formatted
+        parsed = urllib.parse.urlparse(formatted)
+        if not parsed.hostname:
+            return None
+        server_url = f"{parsed.scheme}://{parsed.hostname}"
+        if parsed.port:
+            server_url += f":{parsed.port}"
+        res = {"server": server_url}
+        if parsed.username:
+            res["username"] = urllib.parse.unquote(parsed.username)
+        if parsed.password:
+            res["password"] = urllib.parse.unquote(parsed.password)
+        return res
+    except Exception:
+        return None
+
+
 def _muse_frame(page):
-    return next((f for f in page.frames if "/service/" in f.url and "muse.ai" in f.url), None)
+    if any(k in page.url for k in ("muse.ai/", "localhost:", "127.0.0.1:")) and not any(k in page.url for k in ("shifter.io", "browse")):
+        return page.main_frame
+    return next((f for f in page.frames if "/service/" in f.url and "muse.ai" in f.url), None) or page.main_frame
 
 
 async def _body_text(page) -> str:
@@ -350,7 +380,7 @@ async def _click_shifter_back(page) -> bool:
     return True
 
 
-async def _ensure_landed(page, log_fn, timeout: float = 90.0, job_id: str = "default", round_idx: int = 1) -> str:
+async def _ensure_landed(page, log_fn, timeout: float = 90.0, job_id: str = "default", round_idx: int = 1, is_direct: bool = False) -> str:
     t0 = time.time()
     back_clicked = 0
     while time.time() - t0 < timeout:
@@ -375,27 +405,28 @@ async def _ensure_landed(page, log_fn, timeout: float = 90.0, job_id: str = "def
                 pass
             return "rate_limited"
 
-        callback = next((fr for fr in page.frames if "auth.meta.com" in fr.url), None)
-        if callback:
-            txt = ""
-            try:
-                txt = await callback.evaluate("() => (document.body ? document.body.innerText : '')")
-            except Exception:
-                pass
-            if ("something went wrong" in txt.lower() or "sorry" in txt.lower()) and back_clicked < 2:
-                if "you can't create a new account right now" not in txt.lower():
-                    if await _click_shifter_back(page):
-                        back_clicked += 1
-                        log_fn("OIDC callback error -> klik kembali")
-                        await page.wait_for_timeout(4500)
-                        continue
+        if not is_direct:
+            callback = next((fr for fr in page.frames if "auth.meta.com" in fr.url), None)
+            if callback:
+                txt = ""
+                try:
+                    txt = await callback.evaluate("() => (document.body ? document.body.innerText : '')")
+                except Exception:
+                    pass
+                if ("something went wrong" in txt.lower() or "sorry" in txt.lower()) and back_clicked < 2:
+                    if "you can't create a new account right now" not in txt.lower():
+                        if await _click_shifter_back(page):
+                            back_clicked += 1
+                            log_fn("OIDC callback error -> klik kembali")
+                            await page.wait_for_timeout(4500)
+                            continue
 
-        if time.time() - t0 > 30 and back_clicked < 2:
-            if await _click_shifter_back(page):
-                back_clicked += 1
-                log_fn("Landing tertahan >30s -> klik kembali")
-                await page.wait_for_timeout(4500)
-                continue
+            if time.time() - t0 > 30 and back_clicked < 2:
+                if await _click_shifter_back(page):
+                    back_clicked += 1
+                    log_fn("Landing tertahan >30s -> klik kembali")
+                    await page.wait_for_timeout(4500)
+                    continue
         await page.wait_for_timeout(1200)
 
     # End / Timeout diagnostics (hanya simpan 1 screenshot debug jika benar-benar unknown di akhir timeout)
@@ -569,6 +600,7 @@ async def _run_one_round(
     invite_code: str,
     job_id: str,
     log_path: Path,
+    proxy_url: str = "",
 ) -> dict:
     tz, locale = GEO.get(country.lower(), ("Asia/Hong_Kong", "zh-HK"))
     email = rand_email()
@@ -581,14 +613,33 @@ async def _run_one_round(
         print(line, flush=True)
 
     log_fn(f"Start {email} | {first} {last} | {month} {day}, {year}")
-    context = await browser.new_context(
-        timezone_id=tz,
-        locale="en-US",
-        viewport={"width": 1366, "height": 860},
-        ignore_https_errors=True,
-    )
+    pcfg = _parse_proxy_config(proxy_url, country)
+    ctx_kwargs = {
+        "timezone_id": tz,
+        "locale": "en-US",
+        "viewport": {"width": 1366, "height": 860},
+        "ignore_https_errors": True,
+    }
+    if pcfg:
+        ctx_kwargs["proxy"] = pcfg
+        log_fn(f"Menggunakan Custom Proxy: {pcfg['server']}")
 
-    # Tanpa context.route() agar tidak memperlambat/mengganggu Turnstile Shifter
+    context = await browser.new_context(**ctx_kwargs)
+
+    is_direct = (country.lower() == "direct") or bool(pcfg)
+
+    if bool(pcfg):
+        async def _block_assets(route):
+            try:
+                if route.request.resource_type in ("image", "media", "font"):
+                    await route.abort()
+                else:
+                    await route.continue_()
+            except Exception:
+                pass
+        await context.route("**/*", _block_assets)
+        log_fn("Route blocker aktif: Memblokir resource image, media, font untuk hemat kuota proxy.")
+
     page = await context.new_page()
     page.set_default_timeout(45000)
 
@@ -598,17 +649,22 @@ async def _run_one_round(
     page_text = ""
 
     try:
-        url = build_shifter_url(target_url or "https://muse.ai/", country)
-        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        if is_direct:
+            url = target_url or "https://muse.ai/"
+            log_fn(f"Membuka direct URL (tanpa Shifter): {url}")
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        else:
+            url = build_shifter_url(target_url or "https://muse.ai/", country)
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
 
-        if not await _handle_gate(page, log_fn, timeout=120.0):
-            try:
-                await page.screenshot(path=str(SHOTS / f"debug_gate_{idx}.png"))
-                log_fn(f"URL={page.url} | TXT={(await _body_text(page))[:200]!r}")
-            except Exception:
-                pass
-            status = "gate_failed"
-            return {"email": email, "status": status, "rc": 8}
+            if not await _handle_gate(page, log_fn, timeout=120.0):
+                try:
+                    await page.screenshot(path=str(SHOTS / f"debug_gate_{idx}.png"))
+                    log_fn(f"URL={page.url} | TXT={(await _body_text(page))[:200]!r}")
+                except Exception:
+                    pass
+                status = "gate_failed"
+                return {"email": email, "status": status, "rc": 8}
 
         frame = await _wait_frame(page, EMAIL_JS, "email-form", log_fn, timeout=90.0)
         inp = frame.locator('input[placeholder*="Mobile number or email"]').first
@@ -762,7 +818,7 @@ async def _run_one_round(
         log_fn("Profil disubmit")
 
         await page.wait_for_timeout(2500)
-        landed_res = await _ensure_landed(page, log_fn, timeout=90.0, job_id=job_id, round_idx=idx)
+        landed_res = await _ensure_landed(page, log_fn, timeout=90.0, job_id=job_id, round_idx=idx, is_direct=is_direct)
         if landed_res == "rate_limited":
             status = "rate_limited"
             err_msg = "Meta rate-limit: IP proxy ini sedang dibatasi untuk buat akun baru"
@@ -821,6 +877,7 @@ async def run_batch(
     target_url: str = "https://muse.ai/",
     invite_code: str = "",
     job_id: str = "",
+    proxy_url: str = "",
     on_round_done: Callable[[int, int, dict], None] | None = None,
 ) -> dict:
     """Jalankan batch registrasi memakai 1–2 warm Chromium + isolated contexts (mendukung auto rotasi 5 negara & rate-limit skip)."""
@@ -834,11 +891,13 @@ async def run_batch(
     raw_c = (country or "auto").strip().lower()
     if raw_c == "auto" or not raw_c:
         country_pool = list(SUPPORTED_COUNTRIES)
+    elif raw_c == "direct":
+        country_pool = ["direct"]
     elif "," in raw_c:
-        country_pool = [c.strip() for c in raw_c.split(",") if c.strip() in GEO]
+        country_pool = [c.strip() for c in raw_c.split(",") if c.strip() in GEO or c.strip() == "direct"]
         if not country_pool:
             country_pool = list(SUPPORTED_COUNTRIES)
-    elif raw_c in GEO:
+    elif raw_c in GEO or raw_c == "direct":
         country_pool = [raw_c]
     else:
         country_pool = list(SUPPORTED_COUNTRIES)
@@ -905,7 +964,7 @@ async def run_batch(
                 lp = SHOTS / f"{job_id}_r{idx}_{chosen_country}.log"
 
                 print(f"[R{idx}] Mulai ({chosen_country.upper()})", flush=True)
-                res = await _run_one_round(idx, b, otp_hub, chosen_country, target_url, invite_code, job_id, lp)
+                res = await _run_one_round(idx, b, otp_hub, chosen_country, target_url, invite_code, job_id, lp, proxy_url=proxy_url)
                 res["country"] = chosen_country
 
                 if res.get("status") == "rate_limited":
