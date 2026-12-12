@@ -1,0 +1,16 @@
+.env
+.bot_state.json
+accounts_*.json
+waitlist_*.json
+*.lock
+ips.json
+.venv/
+.pw-browsers/
+.tmp/
+.profiles/
+shots/
+__pycache__/
+*.pyc
+node_modules/
+cloudflare-tempmail/.wrangler/
+*.log

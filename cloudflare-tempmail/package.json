@@ -1,0 +1,20 @@
+{
+  "name": "musechiper-tempmail",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Cloudflare Email Worker + D1 Temp-Mail Web OTP untuk musechiper.my.id",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:create": "wrangler d1 create musechiper-mail-db",
+    "db:init": "wrangler d1 execute musechiper-mail-db --remote --file=./schema.sql",
+    "db:init:local": "wrangler d1 execute musechiper-mail-db --local --file=./schema.sql"
+  },
+  "dependencies": {
+    "postal-mime": "^2.4.7"
+  },
+  "devDependencies": {
+    "wrangler": "^3.99.0"
+  }
+}

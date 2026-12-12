@@ -1,0 +1,778 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+telegram_bot.py — Bot Telegram simpel untuk MuseChiper (zero extra dependencies).
+
+Fitur:
+  - Input kode undangan pendek (6 digit/karakter) atau link lengkap https://muse.ai/...
+  - Menjalankan registrasi di belakang layar (--headless) via run_hk.py
+  - Cek status & log proses, hasil akun, dan OTP terbaru dari Web Temp-Mail
+  - Menu tombol inline dengan ikon yang jelas
+
+Konfigurasi di .env:
+  TELEGRAM_BOT_TOKEN=<token dari @BotFather>
+  TELEGRAM_ALLOWED_IDS=          # kosong = terbuka untuk siapa saja
+  MUSE_INVITE_URL_TEMPLATE=https://muse.ai/?invite={code}
+  WEB_MAIL_URL=https://mail.musechiper.my.id
+  MAIL_DOMAIN=musechiper.my.id
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from common import BASE, SHOTS, load_env  # noqa: E402
+import mail_watch  # noqa: E402
+import muse_engine  # noqa: E402
+import muse_store  # noqa: E402
+
+load_env()
+
+STATE_FILE = BASE / ".bot_state.json"
+DEFAULT_TEMPLATE = "https://muse.ai/?invite={code}"
+DEFAULT_TARGET = "https://muse.ai/"
+
+JOB_LOCK = threading.Lock()
+JOB_INFO: dict = {
+    "running": False,
+    "proc": None,
+    "started_at": 0.0,
+    "target_url": "",
+    "invite_code": "",
+    "rounds": 0,
+    "done": 0,
+    "ok": 0,
+    "chat_id": None,
+    "log_path": "",
+}
+
+AWAITING_INVITE: set[int] = set()
+AWAITING_CUSTOM_QTY: dict[int, tuple[str, str]] = {}
+
+
+def _bot_token() -> str:
+    return os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+
+
+def _allowed_ids() -> set[int]:
+    raw = os.environ.get("TELEGRAM_ALLOWED_IDS", "").strip()
+    if not raw:
+        return set()
+    out: set[int] = set()
+    for part in raw.split(","):
+        part = part.strip()
+        if part.isdigit():
+            out.add(int(part))
+    return out
+
+
+def is_authorized(user_id: int | None) -> bool:
+    allowed = _allowed_ids()
+    if not allowed:
+        return True
+    return user_id in allowed
+
+
+def invite_template() -> str:
+    return os.environ.get("MUSE_INVITE_URL_TEMPLATE", DEFAULT_TEMPLATE).strip() or DEFAULT_TEMPLATE
+
+
+def parse_invite_input(text: str) -> tuple[str | None, str | None]:
+    """Kembalikan (kode_singkat, target_url) dari input user.
+
+    Mendukung:
+      - Kode pendek 4–16 karakter/digit (misal: 123456, AB12CD)
+      - URL penuh https://muse.ai/...
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None, None
+
+    if raw.startswith(("http://", "https://")):
+        parsed = urllib.parse.urlparse(raw)
+        host = (parsed.hostname or "").lower()
+        if host == "muse.ai" or host.endswith(".muse.ai"):
+            qs = urllib.parse.parse_qs(parsed.query)
+            code = (
+                (qs.get("invite") or qs.get("code") or qs.get("ref") or [""])[0]
+                or parsed.path.strip("/").split("/")[-1]
+                or "url"
+            )
+            return code[:24], raw
+        return None, None
+
+    if re.fullmatch(r"[A-Za-z0-9_-]{4,16}", raw):
+        tmpl = invite_template()
+        url = tmpl.replace("{code}", urllib.parse.quote(raw))
+        return raw, url
+
+    return None, None
+
+
+def load_state() -> dict:
+    default = {
+        "rounds": 1,
+        "parallel": True,
+        "headless": True,
+        "concurrency": 4,
+        "last_invite_code": "",
+        "last_target_url": "",
+    }
+    if STATE_FILE.exists():
+        try:
+            saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                default.update(saved)
+        except Exception:
+            pass
+    return default
+
+
+def save_state(state: dict) -> None:
+    try:
+        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def tg_call(method: str, payload: dict | None = None, timeout: int = 35) -> dict:
+    token = _bot_token()
+    if not token:
+        raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi di .env")
+    url = f"https://api.telegram.org/bot{token}/{method}"
+    data = json.dumps(payload or {}).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8", "ignore"))
+
+
+def send_msg(chat_id: int, text: str, reply_markup: dict | None = None, parse_mode: str | None = None) -> dict:
+    payload: dict = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    return tg_call("sendMessage", payload)
+
+
+def edit_msg(chat_id: int, message_id: int, text: str, reply_markup: dict | None = None, parse_mode: str | None = None) -> None:
+    payload: dict = {
+        "chat_id": chat_id,
+        "message_id": message_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    if parse_mode:
+        payload["parse_mode"] = parse_mode
+    try:
+        tg_call("editMessageText", payload)
+    except urllib.error.HTTPError:
+        # Ignore "message is not modified" or fallback silently
+        pass
+    except Exception:
+        pass
+
+
+def answer_cb(cb_id: str, text: str = "") -> None:
+    try:
+        payload: dict = {"callback_query_id": cb_id}
+        if text:
+            payload["text"] = text[:180]
+        tg_call("answerCallbackQuery", payload, timeout=10)
+    except Exception:
+        pass
+
+
+def main_menu_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🎟 Masukkan Kode Undangan", "callback_data": "invite"}],
+            [{"text": "🚀 Gas Daftar Muse", "callback_data": "run_default"}],
+            [
+                {"text": "📊 Cek Progres", "callback_data": "status"},
+                {"text": "📋 Riwayat Akun", "callback_data": "orders"},
+            ],
+            [
+                {"text": "📬 Cek Kode OTP", "callback_data": "otp"},
+                {"text": "⚙️ Pengaturan", "callback_data": "settings"},
+            ],
+        ]
+    }
+
+
+def back_menu_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "🏠 Menu Utama", "callback_data": "menu"}],
+        ]
+    }
+
+
+TIER_COUNTS = (1, 3, 5, 10, 15, 20, 30, 31)
+
+
+def invite_confirm_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "1B", "callback_data": "run_invite_1"},
+                {"text": "3B", "callback_data": "run_invite_3"},
+                {"text": "5B", "callback_data": "run_invite_5"},
+            ],
+            [
+                {"text": "10B", "callback_data": "run_invite_10"},
+                {"text": "30B Max", "callback_data": "run_invite_30"},
+            ],
+            [
+                {"text": "✏️ Jumlah Lain", "callback_data": "custom_qty"},
+            ],
+            [
+                {"text": "🔄 Ganti Kode", "callback_data": "invite"},
+                {"text": "❌ Batal", "callback_data": "menu"},
+            ],
+        ]
+    }
+
+
+def settings_keyboard(state: dict) -> dict:
+    par_label = "⚡ Mode Cepat: Aktif" if state.get("parallel") else "⚡ Mode Cepat: Nonaktif"
+    hl_label = "🕶 Latar Belakang: Aktif" if state.get("headless", True) else "🕶 Latar Belakang: Nonaktif"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": f"🔁 Jumlah Standar: {state.get('rounds', 1)}", "callback_data": "set_rounds"},
+                {"text": par_label, "callback_data": "set_parallel"},
+            ],
+            [{"text": hl_label, "callback_data": "set_headless"}],
+            [{"text": "🏠 Menu Utama", "callback_data": "menu"}],
+        ]
+    }
+
+
+def main_menu_text(state: dict) -> str:
+    domain = os.environ.get("MAIL_DOMAIN", "musechiper.my.id")
+    running = "Sedang mengisi..." if JOB_INFO.get("running") else "Siap"
+    mode_lbl = "Aktif" if state.get("parallel") else "Nonaktif"
+    hl_lbl = "Aktif" if state.get("headless", True) else "Nonaktif"
+    code_info = f"\n🎟 Kode: {state['last_invite_code']}" if state.get("last_invite_code") else ""
+    return (
+        "🤖 Asisten Registrasi Muse\n"
+        "━━━━━━━━━━━━━━━━\n"
+        f"Status: {running}\n"
+        f"Domain: {domain}\n"
+        f"Mode Cepat: {mode_lbl} | Latar Belakang: {hl_lbl}"
+        f"{code_info}\n\n"
+        "Pilih menu di bawah atau ketik kode undangan Anda:"
+    )
+
+
+def _count_json(path: Path) -> list[dict]:
+    if not path.exists():
+        return []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except Exception:
+        return []
+
+
+def build_status_text() -> str:
+    with JOB_LOCK:
+        running = JOB_INFO["running"]
+        started = JOB_INFO["started_at"]
+        target = JOB_INFO["target_url"]
+        code = JOB_INFO["invite_code"]
+        rounds = JOB_INFO["rounds"]
+        done = JOB_INFO.get("done", 0)
+        ok = JOB_INFO.get("ok", 0)
+        log_path = JOB_INFO["log_path"]
+
+    lines = ["📊 Status Proses", "━━━━━━━━━━━━━━━━"]
+    if running:
+        elapsed = int(time.time() - started)
+        lines.append(f"🟡 Berjalan ({elapsed} detik)")
+        lines.append(f"🔁 Progres: {done}/{rounds} selesai (aktif: {ok})")
+        if code:
+            lines.append(f"🎟 Kode: {code}")
+        lines.append(f"🎯 Target: {target or DEFAULT_TARGET}")
+    else:
+        lines.append("🟢 Tidak ada proses aktif.")
+
+    if log_path and Path(log_path).exists():
+        tail = Path(log_path).read_text(encoding="utf-8", errors="ignore").splitlines()[-10:]
+        if tail:
+            lines.append("\n🧾 Log terakhir:")
+            lines.extend(line[:120] for line in tail)
+    else:
+        logs = sorted(SHOTS.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if logs:
+            tail = logs[0].read_text(encoding="utf-8", errors="ignore").splitlines()[-8:]
+            if tail:
+                lines.append(f"\n🧾 Log ({logs[0].name}):")
+                lines.extend(line[:120] for line in tail)
+
+    return "\n".join(lines)[:3800]
+
+
+def build_orders_text() -> str:
+    ready = _count_json(BASE / "accounts_hk.json")
+    wl = _count_json(BASE / "waitlist_hk.json")
+    lines = [
+        "📦 Hasil Akun Muse",
+        "━━━━━━━━━━━━━━━━",
+        f"✅ Aktif: {len(ready)} | ⏳ Dalam Antrean: {len(wl)}",
+    ]
+    if ready:
+        lines.append("\n🆕 Terbaru (Aktif):")
+        for acc in ready[-5:][::-1]:
+            lines.append(f"• {acc.get('email')} | OTP: {acc.get('code', '-')} | {acc.get('ts', '')}")
+    if wl:
+        lines.append("\n⏳ Terbaru (Antrean):")
+        for acc in wl[-3:][::-1]:
+            lines.append(f"• {acc.get('email')} | {acc.get('ts', '')}")
+    if not ready and not wl:
+        lines.append("\nBelum ada akun yang tercatat.")
+    return "\n".join(lines)[:3800]
+
+
+def build_otp_text() -> str:
+    base = mail_watch.web_mail_url()
+    if not base:
+        return "📬 WEB_MAIL_URL belum diisi di .env."
+    try:
+        msgs = mail_watch.web_list(5, base_url=base)
+    except Exception as e:
+        return f"📬 Gagal cek Web Temp-Mail ({base}):\n{e}"
+
+    lines = [
+        "📬 OTP Terbaru (Web Temp-Mail)",
+        "━━━━━━━━━━━━━━━━",
+        f"🌐 {base}",
+    ]
+    if not msgs:
+        lines.append("\nInbox masih kosong.")
+        return "\n".join(lines)
+
+    for m in msgs:
+        ts = time.strftime("%H:%M:%S", time.localtime(int(m["received_at"]) / 1000))
+        otp = m.get("otp_code") or "-"
+        lines.append(f"\n🔑 OTP: {otp} ({ts})")
+        lines.append(f"   📩 Ke: {m.get('recipient', '-')}")
+        lines.append(f"   📝 {str(m.get('subject') or '(Tanpa subjek)')[:60]}")
+    return "\n".join(lines)[:3800]
+
+
+def _render_progress_card(
+    frame_idx: int,
+    rounds: int,
+    done: int,
+    ok: int,
+    redeemed: int,
+    waitlist: int,
+    failed: int,
+    elapsed: int,
+    invite_code: str,
+    parallel: bool,
+) -> str:
+    spinners = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    sp = spinners[frame_idx % len(spinners)]
+    total = max(1, rounds)
+    pct = min(100, int((done * 100) / total))
+    filled = min(10, int((done * 10) / total))
+    bar = "▓" * filled + "░" * (10 - filled)
+    code_lbl = invite_code or "-"
+    return (
+        f"{sp} Sedang mengisi token Muse...\n"
+        f"━━━━━━━━━━━━━━━━\n"
+        f"🎟 Kode: {code_lbl}\n"
+        f"{bar} {done}/{rounds} ({pct}%)\n\n"
+        f"✅ Berhasil masuk: {ok}B\n"
+        f"❌ Gagal: {failed}\n"
+        f"⏱ Waktu: {elapsed} detik"
+    )
+
+
+def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_code: str, state: dict) -> tuple[bool, str]:
+    job_id = f"tg_{int(time.time())}"
+    with JOB_LOCK:
+        if JOB_INFO["running"]:
+            return False, "⚠️ Masih ada proses yang sedang berjalan. Cek di menu 📊 Status Proses."
+        JOB_INFO["running"] = True
+        JOB_INFO["started_at"] = time.time()
+        JOB_INFO["target_url"] = target_url or DEFAULT_TARGET
+        JOB_INFO["invite_code"] = invite_code
+        JOB_INFO["rounds"] = rounds
+        JOB_INFO["done"] = 0
+        JOB_INFO["ok"] = 0
+        JOB_INFO["redeemed"] = 0
+        JOB_INFO["waitlist"] = 0
+        JOB_INFO["failed"] = 0
+        JOB_INFO["chat_id"] = chat_id
+
+    SHOTS.mkdir(parents=True, exist_ok=True)
+    log_path = SHOTS / f"{job_id}_r1.log"
+    JOB_INFO["log_path"] = str(log_path)
+
+    is_parallel = bool(state.get("parallel", True))
+    progress_msg_id: int | None = None
+    try:
+        sent = send_msg(
+            chat_id,
+            _render_progress_card(0, rounds, 0, 0, 0, 0, 0, 0, invite_code, is_parallel),
+        )
+        progress_msg_id = sent.get("result", {}).get("message_id")
+    except Exception:
+        progress_msg_id = None
+
+    stop_anim = threading.Event()
+    last_push = [0.0]
+
+    def _push_progress(frame_idx: int, force: bool = False) -> None:
+        if not progress_msg_id:
+            return
+        now = time.time()
+        if not force and (now - last_push[0]) < 2.2:
+            return
+        last_push[0] = now
+        with JOB_LOCK:
+            done = JOB_INFO.get("done", 0)
+            ok = JOB_INFO.get("ok", 0)
+            red = JOB_INFO.get("redeemed", 0)
+            wl = JOB_INFO.get("waitlist", 0)
+            fail = JOB_INFO.get("failed", 0)
+            elapsed = int(now - JOB_INFO["started_at"])
+        txt = _render_progress_card(frame_idx, rounds, done, ok, red, wl, fail, elapsed, invite_code, is_parallel)
+        try:
+            edit_msg(chat_id, progress_msg_id, txt)
+        except Exception:
+            pass
+
+    def _anim_loop() -> None:
+        frame = 1
+        while not stop_anim.wait(2.8):
+            _push_progress(frame, force=True)
+            frame += 1
+
+    def _on_round_done(_idx: int, _total: int, res: dict) -> None:
+        with JOB_LOCK:
+            JOB_INFO["done"] = JOB_INFO.get("done", 0) + 1
+            st = res.get("status")
+            if st == "registered":
+                JOB_INFO["ok"] = JOB_INFO.get("ok", 0) + 1
+            elif st == "waitlist":
+                JOB_INFO["waitlist"] = JOB_INFO.get("waitlist", 0) + 1
+            else:
+                JOB_INFO["failed"] = JOB_INFO.get("failed", 0) + 1
+            if res.get("redeemed"):
+                JOB_INFO["redeemed"] = JOB_INFO.get("redeemed", 0) + 1
+            done_now = JOB_INFO["done"]
+        _push_progress(done_now, force=True)
+
+    def _worker() -> None:
+        summary = {"ok": 0, "waitlist": 0, "failed": rounds, "redeemed": 0}
+        err_msg = ""
+        if progress_msg_id:
+            threading.Thread(target=_anim_loop, daemon=True).start()
+        try:
+            conc = int(state.get("concurrency", 4))
+            env_max_conc = os.environ.get("MAX_CONCURRENCY")
+            if env_max_conc and env_max_conc.isascii() and env_max_conc.isdigit():
+                conc = max(1, min(conc, int(env_max_conc)))
+            else:
+                conc = max(1, conc)
+            summary = muse_engine.run_batch_sync(
+                times=rounds,
+                country="hk",
+                parallel=is_parallel,
+                concurrency=conc,
+                headless=bool(state.get("headless", True)),
+                target_url=target_url or DEFAULT_TARGET,
+                invite_code=invite_code,
+                job_id=job_id,
+                on_round_done=_on_round_done,
+            )
+        except Exception as e:
+            err_msg = str(e)
+        finally:
+            stop_anim.set()
+            with JOB_LOCK:
+                JOB_INFO["running"] = False
+                JOB_INFO["proc"] = None
+
+        new_ready, new_wl = muse_store.by_job(job_id, country="hk")
+        elapsed = int(time.time() - JOB_INFO["started_at"])
+        lines = [
+            "🎉 Selesai!",
+            "━━━━━━━━━━━━━━━━",
+            f"⏱ Waktu: {elapsed} detik",
+        ]
+        if invite_code:
+            lines.append(f"🎟 Kode: {invite_code}")
+        lines.append(f"✅ Berhasil masuk: {summary.get('ok', len(new_ready))} | ❌ Gagal: {summary.get('failed', 0)}")
+        if err_msg:
+            lines.append(f"⚠️ Catatan: {err_msg[:180]}")
+        for acc in new_ready[:10]:
+            lines.append(f"\n• {acc.get('email')} | OTP: {acc.get('code', '-')}")
+        if len(new_ready) > 10:
+            lines.append(f"\n...dan {len(new_ready) - 10} akun lainnya.")
+
+        final_text = "\n".join(lines)[:3800]
+        try:
+            if progress_msg_id:
+                edit_msg(chat_id, progress_msg_id, final_text, reply_markup=main_menu_keyboard())
+            else:
+                send_msg(chat_id, final_text, reply_markup=main_menu_keyboard())
+        except Exception as e:
+            print(f"[bot] gagal kirim notifikasi selesai: {e}", flush=True)
+
+    threading.Thread(target=_worker, daemon=True).start()
+    return True, (
+        f"🚀 Mulai proses di belakang layar!\n"
+        f"🔁 Mode Cepat: {'Aktif' if is_parallel else 'Nonaktif'}\n"
+        f"🎟 Kode: {invite_code or '(default)'}\n"
+        f"🕶 Latar Belakang: {'Aktif' if state.get('headless', True) else 'Nonaktif'}"
+    )
+
+
+def handle_message(msg: dict, state: dict) -> None:
+    chat_id = msg.get("chat", {}).get("id")
+    user_id = msg.get("from", {}).get("id")
+    text = (msg.get("text") or "").strip()
+    if chat_id is None or not text:
+        return
+
+    if not is_authorized(user_id):
+        send_msg(chat_id, "⛔ Maaf, bot ini hanya untuk pemilik.")
+        return
+
+    if text.startswith("/start") or text.startswith("/menu"):
+        AWAITING_INVITE.discard(chat_id)
+        AWAITING_CUSTOM_QTY.pop(chat_id, None)
+        send_msg(chat_id, main_menu_text(state), reply_markup=main_menu_keyboard())
+        return
+
+    if text.startswith("/status"):
+        send_msg(chat_id, build_status_text(), reply_markup=back_menu_keyboard())
+        return
+
+    if text.startswith("/otp"):
+        send_msg(chat_id, build_otp_text(), reply_markup=back_menu_keyboard())
+        return
+
+    # Alur Custom Quantity
+    if chat_id in AWAITING_CUSTOM_QTY:
+        if text.isascii() and text.isdigit():
+            qty = int(text)
+            if 1 <= qty <= 31:
+                code, target_url = AWAITING_CUSTOM_QTY.pop(chat_id)
+                state["last_invite_code"] = code
+                state["last_target_url"] = target_url
+                save_state(state)
+                ok, info = start_registration_job(chat_id, qty, target_url, code, state)
+                send_msg(chat_id, info, reply_markup=back_menu_keyboard())
+                return
+        send_msg(chat_id, "Masukkan angka antara 1 sampai 31 ya.", reply_markup=back_menu_keyboard())
+        return
+
+    # User mengirim kode pendek 6 digit atau URL undangan muse.ai
+    code, target_url = parse_invite_input(text)
+    if code and target_url:
+        AWAITING_INVITE.discard(chat_id)
+        AWAITING_CUSTOM_QTY.pop(chat_id, None)
+        state["last_invite_code"] = code
+        state["last_target_url"] = target_url
+        save_state(state)
+        send_msg(
+            chat_id,
+            f"🎟 Kode undangan siap!\n"
+            f"━━━━━━━━━━━━━━━━\n"
+            f"🔑 Kode: {code}\n"
+            f"🎯 Target: {target_url}\n\n"
+            "Pilih jumlah token:",
+            reply_markup=invite_confirm_keyboard(),
+        )
+        return
+
+    if chat_id in AWAITING_INVITE:
+        send_msg(
+            chat_id,
+            "Format kode belum sesuai. Ketik kode undangan atau link lengkapnya ya.",
+            reply_markup=back_menu_keyboard(),
+        )
+        return
+
+    send_msg(chat_id, main_menu_text(state), reply_markup=main_menu_keyboard())
+
+
+def handle_callback(cb: dict, state: dict) -> None:
+    cb_id = cb.get("id", "")
+    data = cb.get("data", "")
+    msg = cb.get("message") or {}
+    chat_id = msg.get("chat", {}).get("id")
+    message_id = msg.get("message_id")
+    user_id = cb.get("from", {}).get("id")
+    if chat_id is None or message_id is None:
+        answer_cb(cb_id)
+        return
+
+    if not is_authorized(user_id):
+        answer_cb(cb_id, "⛔ Akses ditolak")
+        return
+
+    if data == "menu":
+        AWAITING_INVITE.discard(chat_id)
+        AWAITING_CUSTOM_QTY.pop(chat_id, None)
+        answer_cb(cb_id)
+        edit_msg(chat_id, message_id, main_menu_text(state), reply_markup=main_menu_keyboard())
+        return
+
+    if data == "invite":
+        AWAITING_INVITE.add(chat_id)
+        AWAITING_CUSTOM_QTY.pop(chat_id, None)
+        answer_cb(cb_id, "Silakan kirim kode undangan")
+        edit_msg(
+            chat_id,
+            message_id,
+            "🎟 Masukkan Kode Undangan\n"
+            "━━━━━━━━━━━━━━━━\n"
+            "Silakan ketik kode pendek atau link undangan lengkap Anda:",
+            reply_markup=back_menu_keyboard(),
+        )
+        return
+
+    if data == "custom_qty":
+        code = state.get("last_invite_code", "")
+        target = state.get("last_target_url", DEFAULT_TARGET)
+        if not code:
+            answer_cb(cb_id, "Masukkan kode undangan dulu ya")
+            return
+        AWAITING_CUSTOM_QTY[chat_id] = (code, target)
+        answer_cb(cb_id, "Ketik jumlah...")
+        edit_msg(
+            chat_id,
+            message_id,
+            "✏️ Jumlah Lain\n"
+            "━━━━━━━━━━━━━━━━\n"
+            "Ketik jumlah yang diinginkan (angka 1 sampai 31), contoh: 7",
+            reply_markup=back_menu_keyboard(),
+        )
+        return
+
+    if data == "run_default":
+        answer_cb(cb_id, "Memulai...")
+        ok, info = start_registration_job(chat_id, int(state.get("rounds", 1)), DEFAULT_TARGET, "", state)
+        edit_msg(chat_id, message_id, info, reply_markup=back_menu_keyboard())
+        return
+
+    if data.startswith("run_invite_"):
+        try:
+            rounds = int(data.split("_")[-1])
+        except ValueError:
+            rounds = 1
+        rounds = max(1, min(31, rounds))
+        code = state.get("last_invite_code", "")
+        target = state.get("last_target_url") or DEFAULT_TARGET
+        answer_cb(cb_id, f"Menjalankan {rounds}B ({rounds} ronde)...")
+        ok, info = start_registration_job(chat_id, rounds, target, code, state)
+        edit_msg(chat_id, message_id, info, reply_markup=back_menu_keyboard())
+        return
+
+    if data == "status":
+        answer_cb(cb_id)
+        edit_msg(chat_id, message_id, build_status_text(), reply_markup=back_menu_keyboard())
+        return
+
+    if data == "orders":
+        answer_cb(cb_id)
+        edit_msg(chat_id, message_id, build_orders_text(), reply_markup=back_menu_keyboard())
+        return
+
+    if data == "otp":
+        answer_cb(cb_id, "Cek OTP...")
+        edit_msg(chat_id, message_id, build_otp_text(), reply_markup=back_menu_keyboard())
+        return
+
+    if data == "settings":
+        answer_cb(cb_id)
+        edit_msg(chat_id, message_id, "⚙️ Pengaturan MuseChiper Bot\n━━━━━━━━━━━━━━━━\nKetuk tombol untuk mengubah:", reply_markup=settings_keyboard(state))
+        return
+
+    if data == "set_rounds":
+        cur = int(state.get("rounds", 1))
+        idx = TIER_COUNTS.index(cur) if cur in TIER_COUNTS else -1
+        state["rounds"] = TIER_COUNTS[(idx + 1) % len(TIER_COUNTS)]
+        save_state(state)
+        answer_cb(cb_id, f"Ronde: {state['rounds']}B")
+        edit_msg(chat_id, message_id, "⚙️ Pengaturan MuseChiper Bot\n━━━━━━━━━━━━━━━━\nKetuk tombol untuk mengubah:", reply_markup=settings_keyboard(state))
+        return
+
+    if data == "set_parallel":
+        state["parallel"] = not bool(state.get("parallel", False))
+        save_state(state)
+        answer_cb(cb_id, "Mode Cepat: Aktif" if state["parallel"] else "Mode Cepat: Nonaktif")
+        edit_msg(chat_id, message_id, "⚙️ Pengaturan MuseChiper Bot\n━━━━━━━━━━━━━━━━\nKetuk tombol untuk mengubah:", reply_markup=settings_keyboard(state))
+        return
+
+    if data == "set_headless":
+        state["headless"] = not bool(state.get("headless", True))
+        save_state(state)
+        answer_cb(cb_id, "Belakang layar: ON" if state["headless"] else "Belakang layar: OFF")
+        edit_msg(chat_id, message_id, "⚙️ Pengaturan MuseChiper Bot\n━━━━━━━━━━━━━━━━\nKetuk tombol untuk mengubah:", reply_markup=settings_keyboard(state))
+        return
+
+    answer_cb(cb_id)
+
+
+def main() -> int:
+    token = _bot_token()
+    if not token:
+        print("[ERROR] TELEGRAM_BOT_TOKEN belum diisi di .env", flush=True)
+        return 1
+
+    me = tg_call("getMe", timeout=15)
+    bot_user = me.get("result", {}).get("username", "unknown")
+    print(f"[bot] MuseChiper Telegram Bot aktif: @{bot_user}", flush=True)
+    print(f"[bot] Akses: {'terbuka untuk siapa saja' if not _allowed_ids() else sorted(_allowed_ids())}", flush=True)
+    print(f"[bot] Template undangan: {invite_template()}", flush=True)
+
+    state = load_state()
+    offset = 0
+    while True:
+        try:
+            res = tg_call("getUpdates", {"offset": offset, "timeout": 25}, timeout=35)
+            for upd in res.get("result") or []:
+                offset = max(offset, int(upd["update_id"]) + 1)
+                if "message" in upd:
+                    handle_message(upd["message"], state)
+                elif "callback_query" in upd:
+                    handle_callback(upd["callback_query"], state)
+        except KeyboardInterrupt:
+            print("\n[bot] Dihentikan.", flush=True)
+            return 0
+        except Exception as e:
+            print(f"[bot] warn: {e}", flush=True)
+            time.sleep(3)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

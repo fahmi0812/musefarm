@@ -1,0 +1,27 @@
+[Unit]
+Description=Muse Farm Telegram Bot & Automation Engine
+After=network.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/home/hatch/musefarm
+ExecStart=/home/hatch/musefarm/run_bot.sh
+Restart=always
+RestartSec=5
+StandardOutput=append:/home/fahmi/Downloads/LAB GITHUB/EXPERIMENTAL/Muse/muse-kit/.tmp/bot.log
+StandardError=append:/home/fahmi/Downloads/LAB GITHUB/EXPERIMENTAL/Muse/muse-kit/.tmp/bot.err
+
+[Install]
+WantedBy=multi-user.target
+
+# --- Cara Pakai ---
+# 1. Sesuaikan WorkingDirectory dan User di atas sesuai environment target:
+#    - Di VM Muse (/home/hatch/musefarm): User=hatch, WorkingDirectory=/home/hatch/musefarm
+#    - Di VPS Linux standar: User=root atau user dedicated, WorkingDirectory=/path/to/muse-kit
+# 2. Salin ke systemd:
+#    sudo cp muse-bot.service /etc/systemd/system/muse-bot.service
+#    sudo systemctl daemon-reload
+#    sudo systemctl enable --now muse-bot.service
+# 3. Cek status:
+#    sudo systemctl status muse-bot.service
