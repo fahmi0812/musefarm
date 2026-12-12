@@ -24,7 +24,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-from common import chrome_path as _chrome_path, load_env, popen_detached_kwargs  # noqa: E402
+from common import BASE, chrome_path as _chrome_path, load_env, popen_detached_kwargs  # noqa: E402
 
 load_env()
 

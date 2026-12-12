@@ -33,8 +33,9 @@ from pathlib import Path
 
 from common import BASE, SHOTS, load_env  # noqa: E402
 import mail_watch  # noqa: E402
-import muse_engine  # noqa: E402
 import muse_store  # noqa: E402
+import tg_client  # noqa: E402
+import concurrent.futures
 
 load_env()
 
@@ -43,6 +44,7 @@ DEFAULT_TEMPLATE = "https://muse.ai/?invite={code}"
 DEFAULT_TARGET = "https://muse.ai/"
 
 JOB_LOCK = threading.Lock()
+STATE_LOCK = threading.Lock()
 JOB_INFO: dict = {
     "running": False,
     "proc": None,
@@ -52,9 +54,26 @@ JOB_INFO: dict = {
     "rounds": 0,
     "done": 0,
     "ok": 0,
+    "redeemed": 0,
+    "waitlist": 0,
+    "failed": 0,
     "chat_id": None,
     "log_path": "",
+    "cancelled": False,
 }
+
+_TG_CLIENT: tg_client.TelegramClient | None = None
+_EXEC_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+
+
+def _client() -> tg_client.TelegramClient:
+    global _TG_CLIENT
+    if _TG_CLIENT is None:
+        token = _bot_token()
+        if not token:
+            raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi di .env")
+        _TG_CLIENT = tg_client.TelegramClient(token, pool_size=4)
+    return _TG_CLIENT
 
 AWAITING_INVITE: set[int] = set()
 AWAITING_CUSTOM_QTY: dict[int, tuple[str, str]] = {}
@@ -146,59 +165,23 @@ def save_state(state: dict) -> None:
 
 
 def tg_call(method: str, payload: dict | None = None, timeout: int = 35) -> dict:
-    token = _bot_token()
-    if not token:
-        raise RuntimeError("TELEGRAM_BOT_TOKEN belum diisi di .env")
-    url = f"https://api.telegram.org/bot{token}/{method}"
-    data = json.dumps(payload or {}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "ignore"))
+    return _client().call(method, payload, timeout=timeout)
 
 
 def send_msg(chat_id: int, text: str, reply_markup: dict | None = None, parse_mode: str | None = None) -> dict:
-    payload: dict = {
-        "chat_id": chat_id,
-        "text": text,
-        "disable_web_page_preview": True,
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
-    return tg_call("sendMessage", payload)
+    return _client().send_msg(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
 
 
 def edit_msg(chat_id: int, message_id: int, text: str, reply_markup: dict | None = None, parse_mode: str | None = None) -> None:
-    payload: dict = {
-        "chat_id": chat_id,
-        "message_id": message_id,
-        "text": text,
-        "disable_web_page_preview": True,
-    }
-    if reply_markup:
-        payload["reply_markup"] = reply_markup
-    if parse_mode:
-        payload["parse_mode"] = parse_mode
     try:
-        tg_call("editMessageText", payload)
-    except urllib.error.HTTPError:
-        # Ignore "message is not modified" or fallback silently
-        pass
+        _client().edit_msg(chat_id, message_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     except Exception:
         pass
 
 
 def answer_cb(cb_id: str, text: str = "") -> None:
     try:
-        payload: dict = {"callback_query_id": cb_id}
-        if text:
-            payload["text"] = text[:180]
-        tg_call("answerCallbackQuery", payload, timeout=10)
+        _client().answer_cb_async(cb_id, text=text[:180] if text else "")
     except Exception:
         pass
 
@@ -334,6 +317,16 @@ def build_status_text() -> str:
     return "\n".join(lines)[:3800]
 
 
+def status_keyboard() -> dict:
+    with JOB_LOCK:
+        running = JOB_INFO["running"]
+    kb = []
+    if running:
+        kb.append([{"text": "⛔ Batalkan Proses", "callback_data": "cancel_job"}])
+    kb.append([{"text": "🏠 Menu Utama", "callback_data": "menu"}])
+    return {"inline_keyboard": kb}
+
+
 def build_orders_text() -> str:
     ready = _count_json(BASE / "accounts_hk.json")
     wl = _count_json(BASE / "waitlist_hk.json")
@@ -412,6 +405,15 @@ def _render_progress_card(
     )
 
 
+def progress_card_keyboard() -> dict:
+    return {
+        "inline_keyboard": [
+            [{"text": "⛔ Batalkan Proses", "callback_data": "cancel_job"}],
+            [{"text": "🏠 Menu Utama", "callback_data": "menu"}],
+        ]
+    }
+
+
 def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_code: str, state: dict) -> tuple[bool, str]:
     job_id = f"tg_{int(time.time())}"
     with JOB_LOCK:
@@ -428,6 +430,7 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
         JOB_INFO["waitlist"] = 0
         JOB_INFO["failed"] = 0
         JOB_INFO["chat_id"] = chat_id
+        JOB_INFO["proc"] = None
 
     SHOTS.mkdir(parents=True, exist_ok=True)
     log_path = SHOTS / f"{job_id}_r1.log"
@@ -439,6 +442,7 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
         sent = send_msg(
             chat_id,
             _render_progress_card(0, rounds, 0, 0, 0, 0, 0, 0, invite_code, is_parallel),
+            reply_markup=progress_card_keyboard(),
         )
         progress_msg_id = sent.get("result", {}).get("message_id")
     except Exception:
@@ -463,7 +467,7 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
             elapsed = int(now - JOB_INFO["started_at"])
         txt = _render_progress_card(frame_idx, rounds, done, ok, red, wl, fail, elapsed, invite_code, is_parallel)
         try:
-            edit_msg(chat_id, progress_msg_id, txt)
+            edit_msg(chat_id, progress_msg_id, txt, reply_markup=progress_card_keyboard())
         except Exception:
             pass
 
@@ -473,26 +477,12 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
             _push_progress(frame, force=True)
             frame += 1
 
-    def _on_round_done(_idx: int, _total: int, res: dict) -> None:
-        with JOB_LOCK:
-            JOB_INFO["done"] = JOB_INFO.get("done", 0) + 1
-            st = res.get("status")
-            if st == "registered":
-                JOB_INFO["ok"] = JOB_INFO.get("ok", 0) + 1
-            elif st == "waitlist":
-                JOB_INFO["waitlist"] = JOB_INFO.get("waitlist", 0) + 1
-            else:
-                JOB_INFO["failed"] = JOB_INFO.get("failed", 0) + 1
-            if res.get("redeemed"):
-                JOB_INFO["redeemed"] = JOB_INFO.get("redeemed", 0) + 1
-            done_now = JOB_INFO["done"]
-        _push_progress(done_now, force=True)
-
     def _worker() -> None:
         summary = {"ok": 0, "waitlist": 0, "failed": rounds, "redeemed": 0}
         err_msg = ""
         if progress_msg_id:
             threading.Thread(target=_anim_loop, daemon=True).start()
+
         try:
             conc = int(state.get("concurrency", 4))
             env_max_conc = os.environ.get("MAX_CONCURRENCY")
@@ -500,17 +490,64 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
                 conc = max(1, min(conc, int(env_max_conc)))
             else:
                 conc = max(1, conc)
-            summary = muse_engine.run_batch_sync(
-                times=rounds,
-                country="hk",
-                parallel=is_parallel,
-                concurrency=conc,
-                headless=bool(state.get("headless", True)),
-                target_url=target_url or DEFAULT_TARGET,
-                invite_code=invite_code,
-                job_id=job_id,
-                on_round_done=_on_round_done,
+
+            cmd = [
+                sys.executable, "-u", str(BASE / "run_hk.py"),
+                "--times", str(rounds),
+                "--concurrency", str(conc),
+                "--job-id", job_id,
+                "--json-progress",
+                "--target-url", target_url or DEFAULT_TARGET,
+            ]
+            if is_parallel:
+                cmd.append("--par")
+            if bool(state.get("headless", True)):
+                cmd.append("--headless")
+            if invite_code:
+                cmd.extend(["--invite-code", invite_code])
+
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                cwd=str(BASE)
             )
+            with JOB_LOCK:
+                JOB_INFO["proc"] = proc
+
+            if proc.stdout:
+                for line in proc.stdout:
+                    line_s = line.strip()
+                    if line_s.startswith("@@PROGRESS "):
+                        try:
+                            pdata = json.loads(line_s[11:])
+                            with JOB_LOCK:
+                                JOB_INFO["done"] = pdata.get("done", JOB_INFO["done"])
+                                JOB_INFO["ok"] = pdata.get("ok", JOB_INFO["ok"])
+                                JOB_INFO["redeemed"] = pdata.get("redeemed", JOB_INFO["redeemed"])
+                                JOB_INFO["waitlist"] = pdata.get("waitlist", JOB_INFO["waitlist"])
+                                JOB_INFO["failed"] = pdata.get("failed", JOB_INFO["failed"])
+                            _push_progress(JOB_INFO["done"], force=True)
+                        except Exception:
+                            pass
+                    elif line_s.startswith("@@SUMMARY "):
+                        try:
+                            summary = json.loads(line_s[10:])
+                        except Exception:
+                            pass
+                    else:
+                        # Append raw output to log file
+                        try:
+                            with open(log_path, "a", encoding="utf-8") as lf:
+                                lf.write(line_s + "\n")
+                        except Exception:
+                            pass
+
+            proc.wait()
+            if proc.returncode != 0 and summary.get("ok", 0) == 0:
+                err_msg = f"Proses keluar dengan kode {proc.returncode}"
         except Exception as e:
             err_msg = str(e)
         finally:
@@ -699,7 +736,26 @@ def handle_callback(cb: dict, state: dict) -> None:
 
     if data == "status":
         answer_cb(cb_id)
-        edit_msg(chat_id, message_id, build_status_text(), reply_markup=back_menu_keyboard())
+        edit_msg(chat_id, message_id, build_status_text(), reply_markup=status_keyboard())
+        return
+
+    if data == "cancel_job":
+        with JOB_LOCK:
+            running = JOB_INFO.get("running", False)
+            proc = JOB_INFO.get("proc")
+        if running and proc:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            with JOB_LOCK:
+                JOB_INFO["running"] = False
+                JOB_INFO["proc"] = None
+            answer_cb(cb_id, "Proses dibatalkan.")
+            edit_msg(chat_id, message_id, "⛔ Proses registrasi berhasil dibatalkan.", reply_markup=back_menu_keyboard())
+        else:
+            answer_cb(cb_id, "Tidak ada proses aktif.")
+            edit_msg(chat_id, message_id, build_status_text(), reply_markup=status_keyboard())
         return
 
     if data == "orders":
@@ -759,13 +815,13 @@ def main() -> int:
     offset = 0
     while True:
         try:
-            res = tg_call("getUpdates", {"offset": offset, "timeout": 25}, timeout=35)
+            res = tg_call("getUpdates", {"offset": offset, "timeout": 25}, timeout=35, use_poll_conn=True)
             for upd in res.get("result") or []:
                 offset = max(offset, int(upd["update_id"]) + 1)
                 if "message" in upd:
-                    handle_message(upd["message"], state)
+                    _EXEC_POOL.submit(handle_message, upd["message"], state)
                 elif "callback_query" in upd:
-                    handle_callback(upd["callback_query"], state)
+                    _EXEC_POOL.submit(handle_callback, upd["callback_query"], state)
         except KeyboardInterrupt:
             print("\n[bot] Dihentikan.", flush=True)
             return 0

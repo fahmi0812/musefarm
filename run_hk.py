@@ -11,6 +11,7 @@ run_hk.py — Entry point cepat rute Hong Kong (menggunakan muse_engine async wa
 
 from __future__ import annotations
 
+import json
 import sys
 
 import muse_engine
@@ -28,6 +29,23 @@ def _arg_val(flag: str, default: str = "") -> str:
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    if "-h" in args or "--help" in args:
+        print("""Usage: run_hk.py [options]
+Options:
+  --times <N>            Number of rounds (default: 1)
+  --par, --parallel      Run in parallel
+  --concurrency <N>      Concurrency level (default: 4)
+  --headless             Run headless
+  --target-url <URL>     Target URL
+  --invite-code <CODE>   Invite code
+  --job-id <ID>          Job ID
+  --json-progress        Output JSON progress
+  --mode <MODE>          Mode (auto, bitbrowser)
+  -h, --help             Show this help message
+""")
+        return 0
+
     times = int(_arg_val("--times", "1"))
     keep = "--keep" in sys.argv
     par = "--par" in sys.argv or "--parallel" in sys.argv
@@ -36,6 +54,8 @@ def main() -> int:
     concurrency = int(_arg_val("--concurrency", "4"))
     target_url = _arg_val("--target-url", "https://muse.ai/")
     invite_code = _arg_val("--invite-code", "").strip()
+    json_progress = "--json-progress" in sys.argv
+    job_id = _arg_val("--job-id", "").strip()
 
     if mode == "bitbrowser":
         legacy_core.cleanup_all(mode="bitbrowser")
@@ -43,6 +63,21 @@ def main() -> int:
             times, keep, [COUNTRY], "muse_register.py",
             mode="bitbrowser", headless=headless, target_url=target_url, invite_code=invite_code,
         )
+
+    counters = {"done": 0, "ok": 0, "redeemed": 0, "waitlist": 0, "failed": 0}
+    def _on_round(idx: int, total: int, res: dict) -> None:
+        counters["done"] += 1
+        st = res.get("status")
+        if st == "registered":
+            counters["ok"] += 1
+        elif st == "waitlist":
+            counters["waitlist"] += 1
+        else:
+            counters["failed"] += 1
+        if res.get("redeemed"):
+            counters["redeemed"] += 1
+        print("@@PROGRESS " + json.dumps({"idx": idx, "total": total, **counters}), flush=True)
+    on_round_done = _on_round
 
     summary = muse_engine.run_batch_sync(
         times=times,
@@ -52,7 +87,13 @@ def main() -> int:
         headless=headless,
         target_url=target_url,
         invite_code=invite_code,
+        job_id=job_id,
+        on_round_done=on_round_done,
     )
+
+    if json_progress:
+        print("@@SUMMARY " + json.dumps(summary), flush=True)
+
     return 0 if summary["ok"] > 0 else 1
 
 
