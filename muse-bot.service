@@ -9,8 +9,8 @@ WorkingDirectory=/home/hatch/musefarm
 ExecStart=/home/hatch/musefarm/run_bot.sh
 Restart=always
 RestartSec=5
-StandardOutput=append:/home/fahmi/Downloads/LAB GITHUB/EXPERIMENTAL/Muse/muse-kit/.tmp/bot.log
-StandardError=append:/home/fahmi/Downloads/LAB GITHUB/EXPERIMENTAL/Muse/muse-kit/.tmp/bot.err
+StandardOutput=append:/home/hatch/musefarm/.tmp/bot.log
+StandardError=append:/home/hatch/musefarm/.tmp/bot.err
 
 [Install]
 WantedBy=multi-user.target
