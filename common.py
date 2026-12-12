@@ -35,7 +35,9 @@ def _playwright_chromium_candidates() -> list[str]:
     pw_env = os.environ.get("PLAYWRIGHT_BROWSERS_PATH")
     roots = []
     if pw_env:
-        roots.append(pathlib.Path(pw_env))
+        p_env_path = pathlib.Path(pw_env)
+        if p_env_path.exists() and any(p_env_path.glob("chromium-*")):
+            roots.append(p_env_path)
     roots.append(BASE / ".pw-browsers")
     roots.extend([
         pathlib.Path.home() / ".cache" / "ms-playwright",

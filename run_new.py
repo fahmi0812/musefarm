@@ -21,6 +21,7 @@ import socket
 import subprocess
 import sys
 import time
+import tempfile
 import urllib.request
 from pathlib import Path
 
@@ -30,6 +31,7 @@ load_env()
 
 API = os.environ.get("BITBROWSER_API", "http://127.0.0.1:54345")
 PROFILES_DIR = Path(".profiles")
+SHORT_PROFILES_DIR = Path(f"/tmp/muse_p_{os.getuid()}") if os.name == "posix" else Path(tempfile.gettempdir()) / "muse_profiles"
 
 GEO = {
     "hk": ("Asia/Hong_Kong", "zh-HK"),
@@ -80,10 +82,19 @@ def _free_port() -> int:
         return s.getsockname()[1]
 
 
-def _wait_cdp_ws(port: int, timeout: float = 45.0) -> str:
+def _wait_cdp_ws(port: int, timeout: float = 45.0, proc: subprocess.Popen | None = None, err_path: Path | None = None) -> str:
     deadline = time.time() + timeout
     last_err = ""
     while time.time() < deadline:
+        if proc is not None and proc.poll() is not None:
+            code = proc.returncode
+            err_detail = ""
+            if err_path and err_path.exists():
+                try:
+                    err_detail = err_path.read_text(encoding="utf-8", errors="ignore").strip()
+                except Exception:
+                    pass
+            raise RuntimeError(f"Chromium process exited immediately with code {code}. Stderr: {err_detail[:1000]}")
         try:
             raw = urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.5).read()
             info = json.loads(raw.decode("utf-8", "ignore"))
@@ -92,7 +103,13 @@ def _wait_cdp_ws(port: int, timeout: float = 45.0) -> str:
         except Exception as e:
             last_err = str(e)
         time.sleep(0.4)
-    raise RuntimeError(f"CDP port {port} tidak siap: {last_err}")
+    err_detail = ""
+    if err_path and err_path.exists():
+        try:
+            err_detail = err_path.read_text(encoding="utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+    raise RuntimeError(f"CDP port {port} tidak siap (timeout {timeout}s): {last_err}. Stderr: {err_detail[:1000]}")
 
 
 def create_profile(tag: str, country: str = "hk") -> str:
@@ -140,58 +157,88 @@ def open_profile(pid: str) -> str:
 def open_standalone(tag: str, country: str = "hk", headless: bool = False) -> tuple[Path, subprocess.Popen, str, int]:
     tz, locale = GEO.get(country.lower(), ("Asia/Hong_Kong", "zh-HK"))
     chrome = _chrome_path()
-    port = _free_port()
-    prof = (PROFILES_DIR / f"muse_{country}_{tag}").resolve()
-    prof.mkdir(parents=True, exist_ok=True)
+
+    tmp_dir = SHORT_PROFILES_DIR.resolve()
+    tmp_dir.mkdir(parents=True, exist_ok=True)
 
     env = os.environ.copy()
     env["TZ"] = tz
-
-    tmp_dir = (BASE / ".tmp").resolve()
-    tmp_dir.mkdir(parents=True, exist_ok=True)
     env["TMPDIR"] = str(tmp_dir)
 
-    args = [
-        chrome,
-        f"--user-data-dir={prof}",
-        f"--remote-debugging-port={port}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--disable-blink-features=AutomationControlled",
-        "--disable-dev-shm-usage",
-        f"--lang={locale}",
-        "--window-size=1366,860",
-    ]
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+    base_profiles_dir = SHORT_PROFILES_DIR
+    base_profiles_dir.mkdir(parents=True, exist_ok=True)
 
-    low_mem = os.environ.get("LOW_MEM_MODE", "").strip().lower()
-    if low_mem in ("1", "true", "yes"):
-        args.extend([
-            "--disable-gpu",
-            "--disable-software-rasterizer",
-            "--renderer-process-limit=2",
-            "--js-flags=--max-old-space-size=256",
-        ])
+    # Retry loop with new port & fresh profile if transient failure occurs
+    for attempt in range(2):
+        port = _free_port()
+        prof = (base_profiles_dir / f"muse_{country}_{tag}_{attempt}").resolve()
+        shutil.rmtree(prof, ignore_errors=True)
+        prof.mkdir(parents=True, exist_ok=True)
 
-    if sys.platform.startswith("linux") and not headless and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
-        print("[warn] DISPLAY tidak terdeteksi, otomatis aktifkan --headless=new", flush=True)
-        headless = True
-    if headless:
-        args.append("--headless=new")
-    args.append("about:blank")
+        err_path = prof / "chrome.err"
+        browser_proc = None
 
-    print(f"[standalone] chrome={chrome} port={port} tz={tz} locale={locale} headless={headless}", flush=True)
-    browser_proc = subprocess.Popen(
-        args,
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        **popen_detached_kwargs(),
-    )
-    ws = _wait_cdp_ws(port)
-    print(f"[ws] {ws}", flush=True)
-    return prof, browser_proc, ws, port
+        args = [
+            chrome,
+            f"--user-data-dir={prof}",
+            f"--remote-debugging-port={port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-blink-features=AutomationControlled",
+            "--disable-dev-shm-usage",
+            f"--lang={locale}",
+            "--window-size=1366,860",
+        ]
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            args.extend(["--no-sandbox", "--disable-setuid-sandbox"])
+
+        low_mem = os.environ.get("LOW_MEM_MODE", "").strip().lower()
+        if low_mem in ("1", "true", "yes"):
+            args.extend([
+                "--disable-gpu",
+                "--disable-software-rasterizer",
+                "--renderer-process-limit=2",
+                "--js-flags=--max-old-space-size=256",
+            ])
+
+        if sys.platform.startswith("linux") and not headless and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
+            print("[warn] DISPLAY tidak terdeteksi, otomatis aktifkan --headless=new", flush=True)
+            headless = True
+        if headless:
+            args.append("--headless=new")
+        args.append("about:blank")
+
+        print(f"[standalone] chrome={chrome} port={port} tz={tz} locale={locale} headless={headless} (attempt {attempt+1})", flush=True)
+        try:
+            with open(err_path, "w", encoding="utf-8") as err_file:
+                browser_proc = subprocess.Popen(
+                    args,
+                    env=env,
+                    stdout=subprocess.DEVNULL,
+                    stderr=err_file,
+                    **popen_detached_kwargs(),
+                )
+            ws = _wait_cdp_ws(port, timeout=45.0, proc=browser_proc, err_path=err_path)
+            print(f"[ws] {ws}", flush=True)
+            return prof, browser_proc, ws, port
+        except Exception as e:
+            if browser_proc is not None:
+                try:
+                    if browser_proc.poll() is None:
+                        browser_proc.terminate()
+                        try:
+                            browser_proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            browser_proc.kill()
+                            browser_proc.wait(timeout=2)
+                except Exception:
+                    pass
+            shutil.rmtree(prof, ignore_errors=True)
+            if attempt == 1:
+                raise
+            print(f"[warn] open_standalone attempt {attempt+1} gagal: {e}. Retry dengan port baru...", flush=True)
+            time.sleep(1)
+    raise RuntimeError("open_standalone gagal setelah retry")
 
 
 def close_standalone(prof: Path, browser_proc: subprocess.Popen, keep: bool = False) -> None:
@@ -235,7 +282,10 @@ def cleanup_all(mode: str = "auto") -> None:
     else:
         if PROFILES_DIR.exists():
             shutil.rmtree(PROFILES_DIR, ignore_errors=True)
-            print("[clean] profil standalone lama dibersihkan", flush=True)
+            print("[clean] profil standalone lokal lama dibersihkan", flush=True)
+        if SHORT_PROFILES_DIR.exists():
+            shutil.rmtree(SHORT_PROFILES_DIR, ignore_errors=True)
+            print("[clean] profil standalone short lama dibersihkan", flush=True)
 
 
 def close_profile(pid: str) -> None:

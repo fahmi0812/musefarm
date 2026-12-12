@@ -550,7 +550,24 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
 
             proc.wait()
             if proc.returncode != 0 and summary.get("ok", 0) == 0:
+                # Ambil baris error terakhir / Runtime error dari log file jika ada
+                log_tail = ""
+                if os.path.exists(log_path):
+                    try:
+                        with open(log_path, "r", encoding="utf-8", errors="replace") as lf:
+                            lines_l = lf.readlines()
+                            for l in reversed(lines_l):
+                                l_s = l.strip()
+                                if "RuntimeError:" in l_s or "Error:" in l_s or "CDP" in l_s or "failed" in l_s.lower():
+                                    log_tail = l_s
+                                    break
+                            if not log_tail and lines_l:
+                                log_tail = lines_l[-1].strip()
+                    except Exception:
+                        pass
                 err_msg = f"Proses keluar dengan kode {proc.returncode}"
+                if log_tail:
+                    err_msg += f": {log_tail[:120]}"
         except Exception as e:
             err_msg = str(e)
         finally:
