@@ -1,0 +1,19 @@
+name = "muse-tempmail"
+main = "src/index.js"
+compatibility_date = "2024-12-01"
+
+# Subdomain Web Temp-Mail (otomatis membuat DNS record di Cloudflare)
+routes = [
+  { pattern = "mail.domainmu.my.id", custom_domain = true }
+]
+
+# Ganti database_id dengan hasil dari: npx wrangler d1 create muse-mail-db
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-mail-db"
+database_id = "<D1_DATABASE_ID>"
+
+[vars]
+MAIL_DOMAIN = "domainmu.my.id"
+BACKUP_GMAIL = "emailkamu@gmail.com"
+RETENTION_DAYS = "7"

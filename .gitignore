@@ -14,3 +14,4 @@ __pycache__/
 node_modules/
 cloudflare-tempmail/.wrangler/
 *.log
+cloudflare-tempmail/wrangler.toml
