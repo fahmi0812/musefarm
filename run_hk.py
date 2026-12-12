@@ -12,12 +12,13 @@ run_hk.py — Entry point cepat rute Hong Kong (menggunakan muse_engine async wa
 from __future__ import annotations
 
 import json
+import os
 import sys
 
 import muse_engine
 import run_new as legacy_core
 
-COUNTRY = "hk"
+COUNTRY = os.getenv("SHIFTER_COUNTRY", "auto")
 
 
 def _arg_val(flag: str, default: str = "") -> str:
@@ -34,6 +35,7 @@ def main() -> int:
         print("""Usage: run_hk.py [options]
 Options:
   --times <N>            Number of rounds (default: 1)
+  --country <COUNTRY>    Country code/auto (default: auto or SHIFTER_COUNTRY)
   --par, --parallel      Run in parallel
   --concurrency <N>      Concurrency level (default: 4)
   --headless             Run headless
@@ -47,6 +49,7 @@ Options:
         return 0
 
     times = int(_arg_val("--times", "1"))
+    country = _arg_val("--country", os.getenv("SHIFTER_COUNTRY", "auto")).strip()
     keep = "--keep" in sys.argv
     par = "--par" in sys.argv or "--parallel" in sys.argv
     headless = "--headless" in sys.argv
@@ -59,8 +62,9 @@ Options:
 
     if mode == "bitbrowser":
         legacy_core.cleanup_all(mode="bitbrowser")
+        target_country = country if country and country != "auto" else "hk"
         return legacy_core.run_parallel(
-            times, keep, [COUNTRY], "muse_register.py",
+            times, keep, [target_country], "muse_register.py",
             mode="bitbrowser", headless=headless, target_url=target_url, invite_code=invite_code,
         )
 
@@ -81,7 +85,7 @@ Options:
 
     summary = muse_engine.run_batch_sync(
         times=times,
-        country=COUNTRY,
+        country=country,
         parallel=par,
         concurrency=concurrency,
         headless=headless,

@@ -41,7 +41,10 @@ GEO = {
     "us": ("America/New_York", "en-US"),
     "uk": ("Europe/London", "en-GB"),
     "mo": ("Asia/Macau", "zh-MO"),
+    "au": ("Australia/Sydney", "en-AU"),
 }
+
+SUPPORTED_COUNTRIES = ("us", "sg", "au", "kr", "hk")
 
 MONTHS = {
     "January": "01", "February": "02", "March": "03", "April": "04",
@@ -609,10 +612,10 @@ async def _run_one_round(
 
         frame = await _wait_frame(page, EMAIL_JS, "email-form", log_fn, timeout=90.0)
         inp = frame.locator('input[placeholder*="Mobile number or email"]').first
-        
+
         # 1. Tunggu 600ms setelah email-form siap agar React selesai hidrasi
         await page.wait_for_timeout(600)
-        
+
         since_ms = int(time.time() * 1000) - 5000
 
         # 2. Buat loop retry submit maksimal 3 kali
@@ -733,7 +736,7 @@ async def _run_one_round(
                 break
 
         conf = frame.locator('button:has-text("Confirm")').first
-        
+
         # Polling conf.is_enabled() up to 5s (every 300ms)
         poll_start = time.time()
         while time.time() - poll_start < 5.0:
@@ -811,7 +814,7 @@ async def _run_one_round(
 
 async def run_batch(
     times: int = 1,
-    country: str = "hk",
+    country: str = "auto",
     parallel: bool = True,
     concurrency: int = 4,
     headless: bool = True,
@@ -820,12 +823,25 @@ async def run_batch(
     job_id: str = "",
     on_round_done: Callable[[int, int, dict], None] | None = None,
 ) -> dict:
-    """Jalankan batch registrasi memakai 1–2 warm Chromium + isolated contexts."""
+    """Jalankan batch registrasi memakai 1–2 warm Chromium + isolated contexts (mendukung auto rotasi 5 negara & rate-limit skip)."""
     SHOTS.mkdir(parents=True, exist_ok=True)
     if not job_id:
         job_id = f"job_{int(time.time())}"
     if sys.platform.startswith("linux") and not headless and not os.environ.get("DISPLAY") and not os.environ.get("WAYLAND_DISPLAY"):
         headless = True
+
+    # Parse country pool
+    raw_c = (country or "auto").strip().lower()
+    if raw_c == "auto" or not raw_c:
+        country_pool = list(SUPPORTED_COUNTRIES)
+    elif "," in raw_c:
+        country_pool = [c.strip() for c in raw_c.split(",") if c.strip() in GEO]
+        if not country_pool:
+            country_pool = list(SUPPORTED_COUNTRIES)
+    elif raw_c in GEO:
+        country_pool = [raw_c]
+    else:
+        country_pool = list(SUPPORTED_COUNTRIES)
 
     max_conc = 1 if not parallel else max(1, min(concurrency, times))
     num_browsers = 2 if (parallel and times >= 12 and max_conc >= 4) else 1
@@ -846,38 +862,57 @@ async def run_batch(
         num_browsers = 1
     else:
         num_browsers = max(1, num_browsers)
-    chrome = chrome_path()
-    tz, locale = GEO.get(country.lower(), ("Asia/Hong_Kong", "zh-HK"))
-
-    env = os.environ.copy()
-    env["TZ"] = tz
 
     otp_hub = OtpHub()
     sem = asyncio.Semaphore(max_conc)
-    browsers = []
     results: list[dict] = []
+    rate_limited_countries: set[str] = set()
+    country_lock = asyncio.Lock()
 
     print(
-        f"[engine] job={job_id} times={times} conc={max_conc} browsers={num_browsers} "
+        f"[engine] job={job_id} times={times} pool={country_pool} conc={max_conc} browsers={num_browsers} "
         f"headless={headless} invite={invite_code or '-'}",
         flush=True,
     )
 
-    launched_handles: list[tuple[Path, object]] = []
     async with async_playwright() as pw:
-        for bi in range(num_browsers):
+        browser_handles = {}
+        launched_handles = []
+
+        # Luncurkan max(1, min(times, num_browsers)) instance Chromium saja
+        actual_browsers = max(1, min(times, num_browsers))
+        launch_country = country_pool[0] if country_pool else "hk"
+        for bi in range(actual_browsers):
             tag = f"{job_id}_b{bi+1}"
-            prof, bproc, ws, _port = _proc_launcher.open_standalone(tag, country, headless=headless)
+            prof, bproc, ws, _port = _proc_launcher.open_standalone(tag, launch_country, headless=headless)
             launched_handles.append((prof, bproc))
             b = await pw.chromium.connect_over_cdp(ws)
-            browsers.append(b)
+            browser_handles[bi] = b
+
+        fallback_browser = list(browser_handles.values())[0] if browser_handles else None
 
         async def _guarded(idx: int) -> dict:
             await asyncio.sleep(((idx - 1) % max_conc) * 2.0)
             async with sem:
-                b = browsers[(idx - 1) % len(browsers)]
-                lp = SHOTS / f"{job_id}_r{idx}.log"
-                res = await _run_one_round(idx, b, otp_hub, country, target_url, invite_code, job_id, lp)
+                async with country_lock:
+                    available = [c for c in country_pool if c not in rate_limited_countries]
+                    if not available:
+                        rate_limited_countries.clear()
+                        available = country_pool
+                    chosen_country = available[(idx - 1) % len(available)]
+
+                b = browser_handles.get((idx - 1) % len(browser_handles), fallback_browser) if browser_handles else None
+                lp = SHOTS / f"{job_id}_r{idx}_{chosen_country}.log"
+
+                print(f"[R{idx}] Mulai ({chosen_country.upper()})", flush=True)
+                res = await _run_one_round(idx, b, otp_hub, chosen_country, target_url, invite_code, job_id, lp)
+                res["country"] = chosen_country
+
+                if res.get("status") == "rate_limited":
+                    async with country_lock:
+                        rate_limited_countries.add(chosen_country)
+                        print(f"Negara {chosen_country.upper()} kena limit Meta -> ronde berikutnya pindah ke negara lain", flush=True)
+
                 if on_round_done:
                     try:
                         on_round_done(idx, times, res)
@@ -891,7 +926,7 @@ async def run_batch(
                 results.append(await fut)
         finally:
             otp_hub.close()
-            for b in browsers:
+            for b in browser_handles.values():
                 try:
                     await b.close()
                 except Exception:

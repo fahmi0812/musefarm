@@ -42,7 +42,10 @@ GEO = {
     "us": ("America/New_York", "en-US"),
     "uk": ("Europe/London", "en-GB"),
     "mo": ("Asia/Macau", "zh-MO"),
+    "au": ("Australia/Sydney", "en-AU"),
 }
+
+SUPPORTED_COUNTRIES = ("us", "sg", "au", "kr", "hk")
 
 
 def post(path: str, payload: dict) -> dict:

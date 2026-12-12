@@ -145,6 +145,7 @@ def load_state() -> dict:
             "parallel": True,
             "headless": True,
             "concurrency": 4,
+            "country": "auto",
             "last_invite_code": "",
             "last_target_url": "",
         }
@@ -239,16 +240,54 @@ def invite_confirm_keyboard() -> dict:
     }
 
 
+COUNTRY_LABELS = {
+    "auto": "🔄 Otomatis (5 Negara)",
+    "us": "🇺🇸 Amerika",
+    "sg": "🇸🇬 Singapura",
+    "au": "🇦🇺 Australia",
+    "kr": "🇰🇷 Korea Selatan",
+    "hk": "🇭🇰 Hong Kong",
+}
+
+
+def country_keyboard(state: dict) -> dict:
+    cur = state.get("country", "auto")
+    def _lbl(c: str) -> str:
+        name = COUNTRY_LABELS.get(c, c.upper())
+        return f"✅ {name}" if c == cur else name
+
+    return {
+        "inline_keyboard": [
+            [{"text": _lbl("auto"), "callback_data": "set_country:auto"}],
+            [
+                {"text": _lbl("us"), "callback_data": "set_country:us"},
+                {"text": _lbl("sg"), "callback_data": "set_country:sg"},
+            ],
+            [
+                {"text": _lbl("au"), "callback_data": "set_country:au"},
+                {"text": _lbl("kr"), "callback_data": "set_country:kr"},
+            ],
+            [{"text": _lbl("hk"), "callback_data": "set_country:hk"}],
+            [{"text": "⬅️ Kembali ke Pengaturan", "callback_data": "settings"}],
+        ]
+    }
+
+
 def settings_keyboard(state: dict) -> dict:
     par_label = "⚡ Mode Cepat: Aktif" if state.get("parallel") else "⚡ Mode Cepat: Nonaktif"
     hl_label = "🕶 Latar Belakang: Aktif" if state.get("headless", True) else "🕶 Latar Belakang: Nonaktif"
+    country_val = state.get("country", "auto")
+    country_name = COUNTRY_LABELS.get(country_val, country_val.upper())
     return {
         "inline_keyboard": [
             [
                 {"text": f"🔁 Jumlah Standar: {state.get('rounds', 1)}", "callback_data": "set_rounds"},
                 {"text": par_label, "callback_data": "set_parallel"},
             ],
-            [{"text": hl_label, "callback_data": "set_headless"}],
+            [
+                {"text": hl_label, "callback_data": "set_headless"},
+                {"text": f"🌍 Jalur: {country_name}", "callback_data": "country_menu"},
+            ],
             [{"text": "🏠 Menu Utama", "callback_data": "menu"}],
         ]
     }
@@ -259,13 +298,16 @@ def main_menu_text(state: dict) -> str:
     running = "Sedang mengisi..." if JOB_INFO.get("running") else "Siap"
     mode_lbl = "Aktif" if state.get("parallel") else "Nonaktif"
     hl_lbl = "Aktif" if state.get("headless", True) else "Nonaktif"
+    country_val = state.get("country", "auto")
+    country_name = COUNTRY_LABELS.get(country_val, country_val.upper())
     code_info = f"\n🎟 Kode: {state['last_invite_code']}" if state.get("last_invite_code") else ""
     return (
         "🤖 Asisten Registrasi Muse\n"
         "━━━━━━━━━━━━━━━━\n"
         f"Status: {running}\n"
         f"Domain: {domain}\n"
-        f"Mode Cepat: {mode_lbl} | Latar Belakang: {hl_lbl}"
+        f"Mode Cepat: {mode_lbl} | Latar Belakang: {hl_lbl}\n"
+        f"🌍 Jalur: {country_name}"
         f"{code_info}\n\n"
         "Pilih menu di bawah atau ketik kode undangan Anda:"
     )
@@ -822,6 +864,23 @@ def handle_callback(cb: dict, state: dict) -> None:
     if data == "settings":
         answer_cb(cb_id)
         edit_msg(chat_id, message_id, "⚙️ Pengaturan MuseChiper Bot\n━━━━━━━━━━━━━━━━\nKetuk tombol untuk mengubah:", reply_markup=settings_keyboard(state))
+        return
+
+    if data == "country_menu":
+        answer_cb(cb_id)
+        edit_msg(chat_id, message_id, "🌍 Pilih Jalur Negara / Auto\n━━━━━━━━━━━━━━━━\nPilih wilayah atau rotasi otomatis:", reply_markup=country_keyboard(state))
+        return
+
+    if data.startswith("set_country:"):
+        val = data.split(":")[-1].strip().lower()
+        if val in ("auto", "us", "sg", "au", "kr", "hk"):
+            with STATE_LOCK:
+                state["country"] = val
+                save_state(state)
+            answer_cb(cb_id, f"Jalur diubah ke: {COUNTRY_LABELS.get(val, val.upper())}")
+        else:
+            answer_cb(cb_id, "Negara tidak valid")
+        edit_msg(chat_id, message_id, "🌍 Pilih Jalur Negara / Auto\n━━━━━━━━━━━━━━━━\nPilih wilayah atau rotasi otomatis:", reply_markup=country_keyboard(state))
         return
 
     if data == "set_rounds":
