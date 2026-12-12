@@ -139,33 +139,35 @@ def parse_invite_input(text: str) -> tuple[str | None, str | None]:
 
 
 def load_state() -> dict:
-    default = {
-        "rounds": 1,
-        "parallel": True,
-        "headless": True,
-        "concurrency": 4,
-        "last_invite_code": "",
-        "last_target_url": "",
-    }
-    if STATE_FILE.exists():
-        try:
-            saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                default.update(saved)
-        except Exception:
-            pass
-    return default
+    with STATE_LOCK:
+        default = {
+            "rounds": 1,
+            "parallel": True,
+            "headless": True,
+            "concurrency": 4,
+            "last_invite_code": "",
+            "last_target_url": "",
+        }
+        if STATE_FILE.exists():
+            try:
+                saved = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    default.update(saved)
+            except Exception:
+                pass
+        return default
 
 
 def save_state(state: dict) -> None:
-    try:
-        STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    except Exception:
-        pass
+    with STATE_LOCK:
+        try:
+            STATE_FILE.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
 
-def tg_call(method: str, payload: dict | None = None, timeout: int = 35) -> dict:
-    return _client().call(method, payload, timeout=timeout)
+def tg_call(method: str, payload: dict | None = None, timeout: int = 35, use_poll_conn: bool = False) -> dict:
+    return _client().call(method, payload, timeout=timeout, use_poll_conn=use_poll_conn)
 
 
 def send_msg(chat_id: int, text: str, reply_markup: dict | None = None, parse_mode: str | None = None) -> dict:
@@ -420,6 +422,7 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
         if JOB_INFO["running"]:
             return False, "⚠️ Masih ada proses yang sedang berjalan. Cek di menu 📊 Status Proses."
         JOB_INFO["running"] = True
+        JOB_INFO["cancelled"] = False
         JOB_INFO["started_at"] = time.time()
         JOB_INFO["target_url"] = target_url or DEFAULT_TARGET
         JOB_INFO["invite_code"] = invite_code
@@ -556,13 +559,23 @@ def start_registration_job(chat_id: int, rounds: int, target_url: str, invite_co
                 JOB_INFO["running"] = False
                 JOB_INFO["proc"] = None
 
+        with JOB_LOCK:
+            was_cancelled = JOB_INFO.get("cancelled", False)
+
         new_ready, new_wl = muse_store.by_job(job_id, country="hk")
         elapsed = int(time.time() - JOB_INFO["started_at"])
-        lines = [
-            "🎉 Selesai!",
-            "━━━━━━━━━━━━━━━━",
-            f"⏱ Waktu: {elapsed} detik",
-        ]
+        if was_cancelled:
+            lines = [
+                "⛔ Proses dibatalkan.",
+                "━━━━━━━━━━━━━━━━",
+                f"⏱ Waktu: {elapsed} detik",
+            ]
+        else:
+            lines = [
+                "🎉 Selesai!",
+                "━━━━━━━━━━━━━━━━",
+                f"⏱ Waktu: {elapsed} detik",
+            ]
         if invite_code:
             lines.append(f"🎟 Kode: {invite_code}")
         lines.append(f"✅ Berhasil masuk: {summary.get('ok', len(new_ready))} | ❌ Gagal: {summary.get('failed', 0)}")
@@ -617,46 +630,49 @@ def handle_message(msg: dict, state: dict) -> None:
         return
 
     # Alur Custom Quantity
-    if chat_id in AWAITING_CUSTOM_QTY:
-        if text.isascii() and text.isdigit():
-            qty = int(text)
-            if 1 <= qty <= 31:
-                code, target_url = AWAITING_CUSTOM_QTY.pop(chat_id)
-                state["last_invite_code"] = code
-                state["last_target_url"] = target_url
-                save_state(state)
-                ok, info = start_registration_job(chat_id, qty, target_url, code, state)
-                send_msg(chat_id, info, reply_markup=back_menu_keyboard())
-                return
-        send_msg(chat_id, "Masukkan angka antara 1 sampai 31 ya.", reply_markup=back_menu_keyboard())
-        return
+    with STATE_LOCK:
+        if chat_id in AWAITING_CUSTOM_QTY:
+            if text.isascii() and text.isdigit():
+                qty = int(text)
+                if 1 <= qty <= 31:
+                    code, target_url = AWAITING_CUSTOM_QTY.pop(chat_id)
+                    state["last_invite_code"] = code
+                    state["last_target_url"] = target_url
+                    save_state(state)
+                    ok, info = start_registration_job(chat_id, qty, target_url, code, state)
+                    send_msg(chat_id, info, reply_markup=back_menu_keyboard())
+                    return
+            send_msg(chat_id, "Masukkan angka antara 1 sampai 31 ya.", reply_markup=back_menu_keyboard())
+            return
 
     # User mengirim kode pendek 6 digit atau URL undangan muse.ai
-    code, target_url = parse_invite_input(text)
-    if code and target_url:
-        AWAITING_INVITE.discard(chat_id)
-        AWAITING_CUSTOM_QTY.pop(chat_id, None)
-        state["last_invite_code"] = code
-        state["last_target_url"] = target_url
-        save_state(state)
-        send_msg(
-            chat_id,
-            f"🎟 Kode undangan siap!\n"
-            f"━━━━━━━━━━━━━━━━\n"
-            f"🔑 Kode: {code}\n"
-            f"🎯 Target: {target_url}\n\n"
-            "Pilih jumlah token:",
-            reply_markup=invite_confirm_keyboard(),
-        )
-        return
+    with STATE_LOCK:
+        code, target_url = parse_invite_input(text)
+        if code and target_url:
+            AWAITING_INVITE.discard(chat_id)
+            AWAITING_CUSTOM_QTY.pop(chat_id, None)
+            state["last_invite_code"] = code
+            state["last_target_url"] = target_url
+            save_state(state)
+            send_msg(
+                chat_id,
+                f"🎟 Kode undangan siap!\n"
+                f"━━━━━━━━━━━━━━━━\n"
+                f"🔑 Kode: {code}\n"
+                f"🎯 Target: {target_url}\n\n"
+                "Pilih jumlah token:",
+                reply_markup=invite_confirm_keyboard(),
+            )
+            return
 
-    if chat_id in AWAITING_INVITE:
-        send_msg(
-            chat_id,
-            "Format kode belum sesuai. Ketik kode undangan atau link lengkapnya ya.",
-            reply_markup=back_menu_keyboard(),
-        )
-        return
+    with STATE_LOCK:
+        if chat_id in AWAITING_INVITE:
+            send_msg(
+                chat_id,
+                "Format kode belum sesuai. Ketik kode undangan atau link lengkapnya ya.",
+                reply_markup=back_menu_keyboard(),
+            )
+            return
 
     send_msg(chat_id, main_menu_text(state), reply_markup=main_menu_keyboard())
 
@@ -743,6 +759,7 @@ def handle_callback(cb: dict, state: dict) -> None:
         with JOB_LOCK:
             running = JOB_INFO.get("running", False)
             proc = JOB_INFO.get("proc")
+            JOB_INFO["cancelled"] = True
         if running and proc:
             try:
                 proc.terminate()
@@ -799,6 +816,13 @@ def handle_callback(cb: dict, state: dict) -> None:
     answer_cb(cb_id)
 
 
+def _safe_run(fn, *args) -> None:
+    try:
+        fn(*args)
+    except Exception as e:
+        print(f"[bot] worker error: {e}", flush=True)
+
+
 def main() -> int:
     token = _bot_token()
     if not token:
@@ -819,9 +843,9 @@ def main() -> int:
             for upd in res.get("result") or []:
                 offset = max(offset, int(upd["update_id"]) + 1)
                 if "message" in upd:
-                    _EXEC_POOL.submit(handle_message, upd["message"], state)
+                    _EXEC_POOL.submit(_safe_run, handle_message, upd["message"], state)
                 elif "callback_query" in upd:
-                    _EXEC_POOL.submit(handle_callback, upd["callback_query"], state)
+                    _EXEC_POOL.submit(_safe_run, handle_callback, upd["callback_query"], state)
         except KeyboardInterrupt:
             print("\n[bot] Dihentikan.", flush=True)
             return 0

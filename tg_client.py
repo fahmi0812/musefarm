@@ -62,7 +62,7 @@ class TelegramClient:
     def _get_poll_conn(self) -> http.client.HTTPSConnection:
         with self._poll_lock:
             if self._poll_conn is None:
-                self._poll_conn = self._create_conn()
+                self._poll_conn = self._new_conn(timeout=35.0)
             return self._poll_conn
 
     def _reset_poll_conn(self):
